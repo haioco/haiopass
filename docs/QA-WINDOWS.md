@@ -50,6 +50,20 @@ Artifacts:
 | Repair network | Settings → «تعمیر شبکه» | winnat restarted, port released (needs an elevated app; unelevated must show the clear "elevation required" error, never a silent failure) |
 | Updater | Point the manifest at a newer version | Passive download, no dialog, installs on exit |
 
+### Automated probe
+
+`scripts/qa-windows.ps1` collects the machine and app facts in one JSON file and
+prints it. Copy it to the VM, then:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\qa\qa-windows.ps1
+Get-Content C:\qa\qa-report.json
+```
+
+It records OS build, WebView2 presence, exe hashes, the state shape (never the
+password), listeners, proxy HTTP codes, diagnostics files and Defender
+detections for the app.
+
 ## 5. Evidence to attach to the task
 
 - `windows.system_info` output (build number proves Windows 10).
