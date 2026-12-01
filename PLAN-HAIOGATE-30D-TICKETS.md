@@ -83,7 +83,7 @@ Resolution mix: 113 closed, 74 answered/awaiting customer, 1 unanswered.
 
 ## 2. Desktop app gap analysis — what "great" requires
 
-Current app (v5.0.0 in `src-tauri`, public 2.0.6) already has: in-process trojan, local
+Current app (v5.0.0 in `src-tauri`, public 2.0.6) already has: in-process gate client, local
 HTTP CONNECT proxy, PAC, OS proxy config, dev-tool injection (Gradle/Maven/pip/Docker/
 curl), tray, autostart, auto-update, OTP/portal, SOCKS5 + UDP (v3+).
 

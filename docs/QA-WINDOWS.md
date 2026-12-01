@@ -42,7 +42,7 @@ Artifacts:
 | Check | How | Pass |
 |---|---|---|
 | App starts once | Launch twice | Second launch focuses the existing window, no second proxy |
-| Port self-heals | Hold 11032 with `nc -l 11032` (or another app), start | App picks 11033+, shows a notice, proxy works |
+| Port self-heals | Hold 11032 with a PowerShell `TcpListener` (or another app), start | App picks 11033+, shows a notice, proxy works |
 | Honest state | Stop the tunnel server route / use an expired key | UI says «حجم تمام شده» / «کلید نامعتبر» / «مسیر بین‌الملل», not a green Connected |
 | Real traffic | `curl -x http://127.0.0.1:<port> https://www.gstatic.com/generate_204 -o NUL -w "%{http_code}"` | `204` |
 | Gemini preset | Apply «هوش مصنوعی گوگل», open gemini.google.com | Sign-in works, no 403 |
