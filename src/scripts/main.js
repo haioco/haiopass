@@ -773,6 +773,7 @@ saveConfigBtn.addEventListener('click', async () => {
     }
 
     parsedConfig = parsed;
+    lastVerifiedConnectionState = null;
     window.appHasConfig = true;
     configSource = 'manual';
     haiogateAccountId = null;
@@ -986,6 +987,7 @@ async function loadStatus(options = {}) {
 toggle.addEventListener('change', async () => {
   const t = translations[currentLang];
   showError(null);
+  lastVerifiedConnectionState = null;
   setLoading(true, toggle.checked ? t.enabling : t.disabling);
 
   const port = Number.parseInt(portInput.value, 10) || 11032;
@@ -1020,6 +1022,7 @@ portInput.addEventListener('change', async () => {
 
   try {
     await invoke('set_port', { httpPort: port });
+    lastVerifiedConnectionState = null;
     const state = await invoke('get_state');
     if (state.enabled) {
       setLoading(true, t.reloading);
