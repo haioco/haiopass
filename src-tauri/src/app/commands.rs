@@ -168,16 +168,24 @@ pub async fn enable_proxy(
         config.save().map_err(|e| e.to_string())?;
     }
 
-    // 8. Start 60-min refresh interval
+    // 8. Start 60-min refresh interval. Re-enabling without a full disable
+    //    (double toggle) must not detach the previous task: dropping a
+    //    JoinHandle does not stop it, so abort explicitly before replacing.
     let arc_state: std::sync::Arc<AppState> = state.inner().clone();
     {
         let mut interval_handle = state.interval_handle.write().await;
+        if let Some(handle) = interval_handle.take() {
+            handle.abort();
+        }
         *interval_handle = Some(start_refresh_interval(arc_state.clone(), app_handle.clone()));
     }
 
-    // 9. Start health monitor (every 30s)
+    // 9. Start health monitor (every 30s), same single-owner rule.
     {
         let mut health_handle = state.health_handle.write().await;
+        if let Some(handle) = health_handle.take() {
+            handle.abort();
+        }
         *health_handle = Some(start_health_monitor(arc_state.clone(), app_handle.clone()));
     }
 
