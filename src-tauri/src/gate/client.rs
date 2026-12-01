@@ -218,7 +218,7 @@ fn push_address(out: &mut Vec<u8>, host: &str, port: u16) {
 /// verified) → gate request. On success the returned stream is a raw pipe to
 /// `host:port`.
 pub async fn dial(config: &GateConfig, host: &str, port: u16) -> crate::error::Result<GateStream> {
-    open(config, CMD_CONNECT, host, port).await
+    open(config, CMD_CONNECT, host, port, true).await
 }
 
 /// Open a UDP relay session (`UDP_ASSOCIATE`).
@@ -228,7 +228,7 @@ pub async fn dial(config: &GateConfig, host: &str, port: u16) -> crate::error::R
 /// ignores the associate address, so `0.0.0.0:0` is used and the first frame
 /// names the real destination.
 pub async fn dial_udp(config: &GateConfig) -> crate::error::Result<GateStream> {
-    open(config, CMD_UDP_ASSOCIATE, "0.0.0.0", 0).await
+    open(config, CMD_UDP_ASSOCIATE, "0.0.0.0", 0, true).await
 }
 
 async fn open(
@@ -236,6 +236,7 @@ async fn open(
     command: u8,
     host: &str,
     port: u16,
+    track_activity: bool,
 ) -> crate::error::Result<GateStream> {
     let addr = format!("{}:{}", config.server, config.port);
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
@@ -290,14 +291,18 @@ async fn open(
     // No server reply: the stream is a raw pipe from here. Do not read
     // anything — the next byte belongs to the tunnelled session.
 
-    DIAL_COUNT.fetch_add(1, Ordering::Relaxed);
-    LAST_ACTIVITY_EPOCH.store(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0),
-        Ordering::Relaxed,
-    );
+    // Health probes must not masquerade as user traffic: the UI shows these
+    // counters as "your traffic moved", so only real sessions count.
+    if track_activity {
+        DIAL_COUNT.fetch_add(1, Ordering::Relaxed);
+        LAST_ACTIVITY_EPOCH.store(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+            Ordering::Relaxed,
+        );
+    }
 
     tracing::debug!("Gate tunnel established to {}:{} (cmd {})", host, port, command);
     Ok(Box::new(tls))
@@ -332,7 +337,7 @@ pub async fn probe_auth(config: &GateConfig) -> AuthProbe {
     const PROBE_PATH: &str = "/generate_204";
     const READ_TIMEOUT: Duration = Duration::from_secs(6);
 
-    let mut stream = match dial(config, PROBE_HOST, 80).await {
+    let mut stream = match open(config, CMD_CONNECT, PROBE_HOST, 80, false).await {
         Ok(stream) => stream,
         Err(e) => {
             tracing::debug!("Tunnel probe could not connect: {}", e);
@@ -350,10 +355,22 @@ pub async fn probe_auth(config: &GateConfig) -> AuthProbe {
 
     let mut buf = [0u8; 512];
     let read = match tokio::time::timeout(READ_TIMEOUT, stream.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => n,
+        Ok(Ok(0)) => {
+            // TLS completed and the request was written, but the server hung
+            // up without a single byte. A valid key always gets an answer from
+            // the target; this is the server refusing the key and dropping us.
+            return AuthProbe::Rejected;
+        }
+        Ok(Ok(n)) => n,
         _ => return AuthProbe::Unreachable,
     };
     let head = String::from_utf8_lossy(&buf[..read]);
+    classify_probe_response(&String::from_utf8_lossy(&buf[..read]))
+}
+
+/// Decide what a probe response means. Split out so the mapping is unit-tested
+/// without a live tunnel.
+fn classify_probe_response(head: &str) -> AuthProbe {
     let status = head
         .lines()
         .next()
@@ -361,7 +378,10 @@ pub async fn probe_auth(config: &GateConfig) -> AuthProbe {
         .and_then(|code| code.parse::<u16>().ok());
 
     match status {
-        Some(200..=399) => AuthProbe::Ok,
+        // The probe asks for Google's generate_204: only a real 204 proves the
+        // request reached the target through the tunnel. The camouflage site
+        // answers 200/301/409/521 for a refused key, so nothing else is a pass.
+        Some(204) => AuthProbe::Ok,
         Some(_) => AuthProbe::Rejected,
         None => AuthProbe::Unreachable,
     }
@@ -397,6 +417,23 @@ pub async fn probe(config: &GateConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_classifies_only_204_as_ok() {
+        assert_eq!(
+            classify_probe_response("HTTP/1.1 204 No Content\r\n\r\n"),
+            AuthProbe::Ok
+        );
+        for refused in [
+            "HTTP/1.1 200 OK\r\n\r\n",
+            "HTTP/1.1 301 Moved Permanently\r\n\r\n",
+            "HTTP/1.1 409 Conflict\r\n\r\n",
+            "HTTP/1.1 521 <none>\r\n\r\n",
+        ] {
+            assert_eq!(classify_probe_response(refused), AuthProbe::Rejected, "{refused}");
+        }
+        assert_eq!(classify_probe_response("garbage"), AuthProbe::Unreachable);
+    }
 
     #[test]
     fn password_hex_is_56_lowercase_hex_chars() {

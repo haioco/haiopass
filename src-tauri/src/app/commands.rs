@@ -382,7 +382,8 @@ pub async fn collect_diagnostics(
     state: tauri::State<'_, std::sync::Arc<AppState>>,
 ) -> Result<serde_json::Value, String> {
     let (http_port, socks_port, enabled, gate_config, config_source, domain_count,
-         bypass_count, presets, last_fetch, using_fallback, haiogate_account_id) = {
+         bypass_count, presets, preset_revision, last_fetch, using_fallback,
+         haiogate_account_id) = {
         let config = state.config.read().await;
         let s = config.get();
         (
@@ -394,6 +395,7 @@ pub async fn collect_diagnostics(
             s.cached_domains.len(),
             s.bypass_domains.len(),
             s.enabled_presets.clone(),
+            s.preset_revision,
             s.last_fetch,
             s.using_fallback,
             s.haiogate_account_id.clone(),
@@ -422,7 +424,7 @@ pub async fn collect_diagnostics(
             "usingFallback": using_fallback,
             "lastFetch": last_fetch,
             "presets": presets,
-            "presetRevision": 2,
+            "presetRevision": preset_revision,
         },
         "connection": {
             "state": health.state,

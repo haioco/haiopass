@@ -17,7 +17,11 @@
 use std::net::TcpListener;
 
 /// How many consecutive ports we are willing to try before giving up.
-const PORT_SCAN_SPAN: u16 = 20;
+///
+/// Windows `winnat` commonly reserves a contiguous block of ~100 ports that
+/// can contain 11032, so the scan window must be wider than that block or the
+/// app gives up just before the first usable port.
+const PORT_SCAN_SPAN: u16 = 200;
 
 /// True when a loopback TCP listener can be bound on `port` right now.
 pub fn port_available(port: u16) -> bool {
@@ -211,5 +215,15 @@ mod tests {
         let port = held.local_addr().unwrap().port();
         let picked = pick_port(port, &[port.saturating_add(1)]);
         assert!(picked > port + 1);
+    }
+
+    #[test]
+    fn skips_a_whole_reserved_block() {
+        // Simulate the ~100-port winnat reservation that contains 11032.
+        let base = 61000u16;
+        let avoid: Vec<u16> = (0..100).map(|i| base + i).collect();
+        let picked = pick_port(base, &avoid);
+        assert!(!avoid.contains(&picked), "picked a reserved port: {picked}");
+        assert!(picked >= base + 100);
     }
 }

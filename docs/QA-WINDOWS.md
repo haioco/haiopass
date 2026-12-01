@@ -47,7 +47,7 @@ Artifacts:
 | Real traffic | `curl -x http://127.0.0.1:<port> https://www.gstatic.com/generate_204 -o NUL -w "%{http_code}"` | `204` |
 | Gemini preset | Apply «هوش مصنوعی گوگل», open gemini.google.com | Sign-in works, no 403 |
 | Diagnostics | Settings → «کپی گزارش تشخیصی» | JSON written, no password field, ports/state present |
-| Repair network | Settings → «تعمیر شبکه» | winnat restarted, port released |
+| Repair network | Settings → «تعمیر شبکه» | winnat restarted, port released (needs an elevated app; unelevated must show the clear "elevation required" error, never a silent failure) |
 | Updater | Point the manifest at a newer version | Passive download, no dialog, installs on exit |
 
 ## 5. Evidence to attach to the task

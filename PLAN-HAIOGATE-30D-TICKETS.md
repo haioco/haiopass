@@ -278,7 +278,7 @@ Task ids are on the Haio board; GitHub issues opened in `haioco/haiopass`.
 |---|---|---|
 | Remove `trojan` naming from code | f494a009 | **Done** — module `gate`, types `GateConfig`/`TunnelManager`, `access_url`; only wire-level scheme + serde aliases remain |
 | Single instance, port self-healing, winnat repair | 9b83fe55 | **Done** — `netfix.rs`, `tauri-plugin-single-instance`, `pick_port`, `port:changed`, `repair_winnat` |
-| Honest connection state | 9b83fe55 | **Done** — `ConnectionState` + `probe_auth` deep probe + Persian messages in UI |
+| Honest connection state | 9b83fe55 | **Done** — `ConnectionState` + `probe_auth` deep probe + Persian messages in UI; probe accepts only `204` and counts 0-byte drops as a refused key, and health probes no longer inflate user traffic counters |
 | Google preset fix + migration | 8a1f0ff8 | **Done** — identity domains removed, «هوش مصنوعی گوگل» preset, one-time cleanup revision 2 |
 | Diagnostics bundle | b0bc1042 | **Done** — `collect_diagnostics`, settings button, password never included |
 | One download surface | b0bc1042 | **Partial** — updater prefers `my.haio.ir/downloads/haiopass`; `publish-mirror.sh` + `smoke-downloads.sh` + CI job added; **mirror not yet deployed** |
@@ -290,6 +290,6 @@ Task ids are on the Haio board; GitHub issues opened in `haioco/haiopass`.
 | iOS QR/link path | — | **Deferred** — docs + QR only |
 | Win7 / 32-bit / macOS matrix | — | **Partial** — win7 build config exists; decision still open |
 
-Verification so far: `cargo check` clean, `cargo test --lib` 158/158, `cargo clippy` clean
+Verification so far: `cargo check` clean, `cargo test --lib` 160/160, `cargo clippy` clean
 for new code, frontend `vite build` passes, Windows x86_64 GNU binary builds.
 Windows 10 install/tunnel test: tracked under task a328eeee.
