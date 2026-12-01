@@ -34,7 +34,7 @@ pub fn normalize_domain(input: &str) -> Option<String> {
 
     // Strip path / query / fragment.
     let end = value
-        .find(|c| c == '/' || c == '?' || c == '#')
+        .find(['/', '?', '#'])
         .unwrap_or(value.len());
     value = &value[..end];
 
