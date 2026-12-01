@@ -64,6 +64,25 @@ It records OS build, WebView2 presence, exe hashes, the state shape (never the
 password), listeners, proxy HTTP codes, diagnostics files and Defender
 detections for the app.
 
+## 4.1 Result — 2026-12-01 (Windows 10 cloud desktop)
+
+Machine: HaioGate Win10 QA (cloud desktop app 1031), Windows 10 Enterprise LTSC
+Evaluation, version **10.0.19044.1288** (21H2), 2 vCPU / 3 GB, WebView2 runtime
+installed 158.0.4370.45.
+
+| Check | Result |
+|---|---|
+| App starts, config loaded | Pass — 1,917 domains, server `tahrim.haiocloud.com` |
+| Proxy Active | Pass — «Connected · traffic routes through Haio» |
+| Real traffic through tunnel | Pass — `curl -x http://127.0.0.1:11032 https://www.gstatic.com/generate_204` → **204** |
+| SHA-256 of the exe on the guest | `1bf7c0d8…6204a19d` — matches the built artifact |
+| Single instance | Pass — second launch focused the existing window, `tasklist` showed one `haio.exe` |
+| Port self-heals | **Not reproduced on this VM** — an excluded port range did not block a loopback bind and no second listener could hold 11032; the logic is covered by `netfix` unit tests and by the Linux run (11031/11032 busy → 11033/11034, both proxies 204) |
+| Defender / SmartScreen | No block during the test with the unsigned GNU build (downloaded with curl, so the SmartScreen path was not exercised); release builds still require MSVC + Signing |
+
+The same build also passed on Linux: auto-moved 11031/11032 → 11033/11034, HTTP
+and SOCKS5 both returned 204 for `generate_204`.
+
 ## 5. Evidence to attach to the task
 
 - `windows.system_info` output (build number proves Windows 10).

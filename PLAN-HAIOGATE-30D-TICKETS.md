@@ -290,6 +290,10 @@ Task ids are on the Haio board; GitHub issues opened in `haioco/haiopass`.
 | iOS QR/link path | — | **Deferred** — docs + QR only |
 | Win7 / 32-bit / macOS matrix | — | **Partial** — win7 build config exists; decision still open |
 
-Verification so far: `cargo check` clean, `cargo test --lib` 160/160, `cargo clippy` clean
+Verification: `cargo check` clean, `cargo test --lib` 161/161, `cargo clippy` clean
 for new code, frontend `vite build` passes, Windows x86_64 GNU binary builds.
-Windows 10 install/tunnel test: tracked under task a328eeee.
+Windows 10 QA (cloud desktop app 1031, build 10.0.19044.1288): app starts, config
+loads, proxy connects through Haio, `curl` via the HTTP proxy returns **204**, and a
+single instance is enforced. Port self-healing did not reproduce on that VM
+(excluded ranges do not block a loopback bind); it is verified by unit tests and the
+Linux run. Signed MSVC builds still pending SignPath.
