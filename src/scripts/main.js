@@ -612,13 +612,8 @@ async function runHealthCheck() {
   try {
     const res = await invoke('test_connection');
     const text = connectionMessage(res);
-    if (res && res.ok) {
-      setConn('connected', text);
-    } else if (res && res.state === 'proxy_down') {
-      setConn('failed', text);
-    } else {
-      setConn('failed', text);
-    }
+    const state = effectiveConnectionState(res);
+    setConn(state === 'connected' ? 'connected' : 'failed', text);
   } catch (_) {
     setConn('failed', t.failed);
   }
@@ -626,10 +621,23 @@ async function runHealthCheck() {
 
 // Map the backend's connection state to a human sentence. The state is the
 // honest answer: `connected` means an authenticated request actually traversed
-// the tunnel, not merely that a local socket is listening.
+// the tunnel, not merely that a local socket is listening. The 30-second
+// monitor only runs the cheap reachability probe (`verifying`); keep the last
+// authenticated verdict until the deep probe runs again.
+let lastVerifiedConnectionState = null;
+
+function effectiveConnectionState(res) {
+  const state = res && res.state;
+  if (state === 'verifying') {
+    return lastVerifiedConnectionState || 'verifying';
+  }
+  if (state) lastVerifiedConnectionState = state;
+  return state;
+}
+
 function connectionMessage(res) {
   const t = translations[currentLang];
-  switch (res && res.state) {
+  switch (effectiveConnectionState(res)) {
     case 'connected':
       return t.connected;
     case 'auth_rejected':
@@ -638,6 +646,8 @@ function connectionMessage(res) {
       return t.serverUnreachable;
     case 'proxy_down':
       return t.proxyDown;
+    case 'verifying':
+      return t.checking;
     case 'no_config':
       return t.failed;
     default:
@@ -1388,12 +1398,8 @@ listen('tunnel:status', (data) => {
 
 listen('health:check', (data) => {
   if (!toggle.checked || needsProxyConsent) return;
-  const t = translations[currentLang];
-  if (data.ok) {
-    setConn('connected', connectionMessage(data));
-  } else {
-    setConn('failed', connectionMessage(data));
-  }
+  const state = effectiveConnectionState(data);
+  setConn(state === 'connected' ? 'connected' : 'failed', connectionMessage(data));
 });
 
 // The backend moved to a free port because the configured one was taken or

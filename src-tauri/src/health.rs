@@ -23,6 +23,10 @@ pub enum ConnectionState {
     /// Local proxy up, TLS up, but the server refused the key (expired,
     /// removed, quota exhausted) and answered as its camouflage site.
     AuthRejected,
+    /// Local proxy and TLS are up, but this (cheap) cycle did not
+    /// authenticate the account. The UI keeps the last known verdict instead
+    /// of turning a refused key green between deep checks.
+    Verifying,
     /// Server unreachable: DNS, TCP, TLS or the tunnelled request failed.
     ServerUnreachable,
     /// The local listener is not running (crashed port, second instance, ...).
@@ -74,9 +78,9 @@ pub async fn check_gate_health(
         (_, _, false) => ConnectionState::NoConfig,
         (false, _, _) => ConnectionState::ProxyDown,
         (true, false, _) => ConnectionState::ServerUnreachable,
-        // A handshake success is not proof of authentication; the deep probe
-        // upgrades this to Connected or AuthRejected.
-        (true, true, _) => ConnectionState::Connected,
+        // A handshake success is not proof of authentication. Never report
+        // `Connected` here: the deep probe is the only authority on that.
+        (true, true, _) => ConnectionState::Verifying,
     };
 
     GateHealthResult {
@@ -135,10 +139,21 @@ pub struct GateHealthResult {
 }
 
 impl GateHealthResult {
+    /// True only for states that are proven broken. `Verifying` is unknown,
+    /// not a failure — otherwise the 30-second monitor would raise alarms
+    /// (and reset the failure counter) between deep probes.
+    pub fn is_failure(&self) -> bool {
+        !matches!(
+            self.state,
+            ConnectionState::Connected | ConnectionState::Verifying
+        )
+    }
+
     /// Human-readable Persian explanation for the UI and support bundles.
     pub fn message(&self) -> &'static str {
         match self.state {
             ConnectionState::Connected => "اتصال از تونل عبور می‌کند",
+            ConnectionState::Verifying => "در حال بررسی وضعیت حساب…",
             ConnectionState::AuthRejected => {
                 "کلید پذیرفته نشد: منقضی شده، حذف شده یا حجم تمام شده است"
             }
@@ -148,5 +163,30 @@ impl GateHealthResult {
             ConnectionState::ProxyDown => "پروکسی محلی بالا نیست؛ پورت اشغال شده است",
             ConnectionState::NoConfig => "کلید اتصال تنظیم نشده است",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(state: ConnectionState) -> GateHealthResult {
+        GateHealthResult {
+            http_proxy_ok: true,
+            tunnel_ok: true,
+            authenticated: None,
+            state,
+            all_healthy: state == ConnectionState::Connected,
+        }
+    }
+
+    #[test]
+    fn verifying_is_unknown_not_broken() {
+        assert!(!result(ConnectionState::Verifying).is_failure());
+        assert!(!result(ConnectionState::Connected).is_failure());
+        assert!(result(ConnectionState::AuthRejected).is_failure());
+        assert!(result(ConnectionState::ProxyDown).is_failure());
+        assert!(result(ConnectionState::ServerUnreachable).is_failure());
+        assert!(result(ConnectionState::NoConfig).is_failure());
     }
 }

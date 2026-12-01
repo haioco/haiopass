@@ -1010,7 +1010,7 @@ fn start_health_monitor(
                 "lastActivityEpoch": crate::gate::client::LAST_ACTIVITY_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
             });
 
-            if health.all_healthy {
+            if !health.is_failure() {
                 if consecutive_failures > 0 {
                     tracing::info!("Health check recovered after {} failures", consecutive_failures);
                 }
