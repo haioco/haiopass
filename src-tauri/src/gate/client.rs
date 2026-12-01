@@ -365,7 +365,7 @@ pub async fn probe_auth(config: &GateConfig) -> AuthProbe {
         _ => return AuthProbe::Unreachable,
     };
     let head = String::from_utf8_lossy(&buf[..read]);
-    classify_probe_response(&String::from_utf8_lossy(&buf[..read]))
+    classify_probe_response(&head)
 }
 
 /// Decide what a probe response means. Split out so the mapping is unit-tested
