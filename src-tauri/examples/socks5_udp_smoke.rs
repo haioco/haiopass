@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use haio_bypass_lib::config::TrojanConfig;
+use haio_bypass_lib::config::GateConfig;
 use haio_bypass_lib::proxy::socks5::Socks5Server;
 use haio_bypass_lib::proxy::udp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,7 +39,7 @@ fn dns_query(txid: u16) -> Vec<u8> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let shared = Arc::new(RwLock::new(Some(TrojanConfig {
+    let shared = Arc::new(RwLock::new(Some(GateConfig {
         password: "testpass".into(),
         server: "127.0.0.1".into(),
         port: 18443,

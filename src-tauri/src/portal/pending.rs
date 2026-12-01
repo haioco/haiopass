@@ -2,7 +2,7 @@
 //!
 //! Purpose: if the app is killed during Zibal payment, the next launch can
 //! reconcile the invoice. The file therefore must never contain tokens, the
-//! payment URL, mobile numbers, national codes, passwords or trojan URLs.
+//! payment URL, mobile numbers, national codes, passwords or access URLs.
 
 use super::error::PortalError;
 use serde::{Deserialize, Serialize};

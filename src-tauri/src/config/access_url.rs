@@ -1,6 +1,6 @@
-use crate::config::TrojanConfig;
+use crate::config::GateConfig;
 
-pub fn parse_trojan_url(uri: &str) -> Option<TrojanConfig> {
+pub fn parse_access_url(uri: &str) -> Option<GateConfig> {
     let uri = uri.trim();
     // Accept both legacy trojan:// and new haio:// scheme (same wire format).
     let re = regex::Regex::new(
@@ -29,7 +29,7 @@ pub fn parse_trojan_url(uri: &str) -> Option<TrojanConfig> {
         return None;
     }
 
-    Some(TrojanConfig {
+    Some(GateConfig {
         password,
         server,
         port,
@@ -45,7 +45,7 @@ mod tests {
 
     #[test]
     fn test_parse_basic() {
-        let cfg = parse_trojan_url("trojan://mypassword@server.example.com:443?sni=server.example.com#tag")
+        let cfg = parse_access_url("trojan://mypassword@server.example.com:443?sni=server.example.com#tag")
             .unwrap();
         assert_eq!(cfg.password, "mypassword");
         assert_eq!(cfg.server, "server.example.com");
@@ -55,19 +55,19 @@ mod tests {
 
     #[test]
     fn test_parse_no_sni() {
-        let cfg = parse_trojan_url("trojan://pass@1.2.3.4:443").unwrap();
+        let cfg = parse_access_url("trojan://pass@1.2.3.4:443").unwrap();
         assert_eq!(cfg.sni, "1.2.3.4");
     }
 
     #[test]
     fn test_parse_haio_scheme() {
-        let cfg = parse_trojan_url("haio://pass@1.2.3.4:443?sni=example.com").unwrap();
+        let cfg = parse_access_url("haio://pass@1.2.3.4:443?sni=example.com").unwrap();
         assert_eq!(cfg.server, "1.2.3.4");
         assert_eq!(cfg.sni, "example.com");
     }
 
     #[test]
     fn test_invalid() {
-        assert!(parse_trojan_url("not-a-url").is_none());
+        assert!(parse_access_url("not-a-url").is_none());
     }
 }

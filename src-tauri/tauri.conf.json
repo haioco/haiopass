@@ -60,7 +60,10 @@
       "open": true
     },
     "updater": {
-      "endpoints": ["https://github.com/haioco/haiopass/releases/latest/download/latest.json"],
+      "endpoints": [
+        "https://my.haio.ir/downloads/haiopass/latest.json",
+        "https://github.com/haioco/haiopass/releases/latest/download/latest.json"
+      ],
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEwMEQ0OUQ1M0E1Q0VEN0QKUldSOTdWdzYxVWtORUczNVVjMFRQSlpocmR2M2FrUUZoSHlqQldGWVlJSEEzTURnd1VUdUw2VnYK",
       "dialog": false,
       "windows": {

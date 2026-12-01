@@ -1,6 +1,6 @@
-//! In-process Trojan protocol client.
+//! In-process HaioGate tunnel protocol client.
 //!
-//! Replaces the bundled trojan-go child process: no binary is written to disk,
+//! Replaces the bundled legacy child process: no binary is written to disk,
 //! no process is spawned, no SOCKS5 hop exists. One TLS connection carries
 //! exactly one tunnelled session (the protocol cannot be multiplexed), so a
 //! new `dial` per outbound connection is the intended usage. TLS sessions are
@@ -19,30 +19,38 @@
 //! ```
 //!
 //! Note there is no CRLF between CMD and the address — an extra one there
-//! makes trojan-gfw servers reject the request as "not trojan request" and
+//! makes upstream gate servers reject the request as a malformed gate request and
 //! fall back to their web server (verified against production).
 //!
 //! The server sends **no reply** — the tunnelled payload starts flowing in
 //! both directions immediately after the request (verified against the
-//! production trojan-gfw server). Reading a "status byte" here would
+//! production gate server). Reading a "status byte" here would
 //! consume the first payload byte of every stream.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::config::TrojanConfig;
+use crate::config::GateConfig;
 use crate::error::HaioError;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Trojan request command: CONNECT (tunnel a TCP stream).
+/// Successful tunnelled connections since process start. A non-zero value is
+/// the difference between "connected" and "actually carrying traffic" — the
+/// distinction support tickets kept missing.
+pub static DIAL_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Unix timestamp (seconds) of the last successful tunnelled connection.
+pub static LAST_ACTIVITY_EPOCH: AtomicI64 = AtomicI64::new(0);
+
+/// Gate request command: CONNECT (tunnel a TCP stream).
 const CMD_CONNECT: u8 = 0x01;
-/// Trojan request command: UDP_ASSOCIATE (relay datagrams in framed packets).
+/// Gate request command: UDP_ASSOCIATE (relay datagrams in framed packets).
 const CMD_UDP_ASSOCIATE: u8 = 0x03;
 /// SOCKS5 address type: 4-byte IPv4.
 const ATYP_IPV4: u8 = 0x01;
@@ -52,12 +60,12 @@ const ATYP_DOMAIN: u8 = 0x03;
 const ATYP_IPV6: u8 = 0x04;
 
 /// The tunnelled stream: a TLS stream boxed for use with `copy_bidirectional`.
-pub trait TrojanStreamImpl: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> TrojanStreamImpl for T {}
-pub type TrojanStream = Box<dyn TrojanStreamImpl>;
+pub trait GateStreamImpl: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> GateStreamImpl for T {}
+pub type GateStream = Box<dyn GateStreamImpl>;
 
-/// Build the rustls client config, matching the contract trojan-go was
-/// configured with (`trojan/config_writer.rs`, now deleted):
+/// Build the rustls client config, matching the contract the upstream gate expects
+/// configured for the upstream gate:
 /// - certificate verification on, against `sni` (not `remote_addr`)
 /// - ALPN `["h2", "http/1.1"]`
 /// - TLS session resumption enabled for password-only credentials
@@ -76,7 +84,7 @@ fn build_tls_config(identity: Option<&str>) -> crate::error::Result<rustls::Clie
         for err in &loaded.errors {
             tracing::error!("Native certificate store error: {}", err);
         }
-        return Err(HaioError::Trojan(
+        return Err(HaioError::Tunnel(
             "No trusted root certificates available on this system".into(),
         ));
     }
@@ -85,7 +93,7 @@ fn build_tls_config(identity: Option<&str>) -> crate::error::Result<rustls::Clie
     let mut config = match identity {
         Some(identity_id) => {
             let material = crate::device::identity::material(identity_id).ok_or_else(|| {
-                HaioError::Trojan(
+                HaioError::Tunnel(
                     "The enrolled device certificate is not loaded; re-enroll this device".into(),
                 )
             })?;
@@ -94,7 +102,7 @@ fn build_tls_config(identity: Option<&str>) -> crate::error::Result<rustls::Clie
                     material.cert_chain.clone(),
                     material.key.clone_key(),
                 )
-                .map_err(|e| HaioError::Trojan(format!("Invalid device certificate: {}", e)))?
+                .map_err(|e| HaioError::Tunnel(format!("Invalid device certificate: {}", e)))?
         }
         None => builder.with_no_client_auth(),
     };
@@ -175,7 +183,7 @@ fn tls_config(
     Ok(config)
 }
 
-/// Lowercase hex of SHA224(password) — the Trojan auth token.
+/// Lowercase hex of SHA224(password) — the Gate auth token.
 fn password_hex(password: &str) -> String {
     use sha2::{Digest, Sha224};
     let digest = Sha224::digest(password.as_bytes());
@@ -204,12 +212,12 @@ fn push_address(out: &mut Vec<u8>, host: &str, port: u16) {
     out.extend_from_slice(&port.to_be_bytes());
 }
 
-/// Open a tunnelled connection to `host:port` through the Trojan server.
+/// Open a tunnelled connection to `host:port` through the gate server.
 ///
 /// Performs: TCP connect to the server → TLS handshake (SNI = `config.sni`,
-/// verified) → Trojan request. On success the returned stream is a raw pipe to
+/// verified) → gate request. On success the returned stream is a raw pipe to
 /// `host:port`.
-pub async fn dial(config: &TrojanConfig, host: &str, port: u16) -> crate::error::Result<TrojanStream> {
+pub async fn dial(config: &GateConfig, host: &str, port: u16) -> crate::error::Result<GateStream> {
     open(config, CMD_CONNECT, host, port).await
 }
 
@@ -219,26 +227,26 @@ pub async fn dial(config: &TrojanConfig, host: &str, port: u16) -> crate::error:
 /// length-prefixed, address-tagged datagrams (see `proxy::udp`). The server
 /// ignores the associate address, so `0.0.0.0:0` is used and the first frame
 /// names the real destination.
-pub async fn dial_udp(config: &TrojanConfig) -> crate::error::Result<TrojanStream> {
+pub async fn dial_udp(config: &GateConfig) -> crate::error::Result<GateStream> {
     open(config, CMD_UDP_ASSOCIATE, "0.0.0.0", 0).await
 }
 
 async fn open(
-    config: &TrojanConfig,
+    config: &GateConfig,
     command: u8,
     host: &str,
     port: u16,
-) -> crate::error::Result<TrojanStream> {
+) -> crate::error::Result<GateStream> {
     let addr = format!("{}:{}", config.server, config.port);
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
         .await
         .map_err(|_| {
-            HaioError::Trojan(format!(
+            HaioError::Tunnel(format!(
                 "Connect to {} timed out after {:?}",
                 addr, CONNECT_TIMEOUT
             ))
         })?
-        .map_err(|e| HaioError::Trojan(format!("Connect to {} failed: {}", addr, e)))?;
+        .map_err(|e| HaioError::Tunnel(format!("Connect to {} failed: {}", addr, e)))?;
     tcp.set_nodelay(true)?;
 
     // SNI is distinct from the dial address: it may name a CDN front. The
@@ -250,7 +258,7 @@ async fn open(
         &config.sni
     };
     let server_name = rustls::pki_types::ServerName::try_from(sni.to_string())
-        .map_err(|e| HaioError::Trojan(format!("Invalid SNI '{}': {}", sni, e)))?;
+        .map_err(|e| HaioError::Tunnel(format!("Invalid SNI '{}': {}", sni, e)))?;
 
     let connector = tokio_rustls::TlsConnector::from(tls_config(
         sni,
@@ -262,12 +270,12 @@ async fn open(
     )
     .await
     .map_err(|_| {
-        HaioError::Trojan(format!(
+        HaioError::Tunnel(format!(
             "TLS handshake with {} timed out after {:?}",
             addr, HANDSHAKE_TIMEOUT
         ))
     })?
-    .map_err(|e| HaioError::Trojan(format!("TLS handshake with {} failed: {}", addr, e)))?;
+    .map_err(|e| HaioError::Tunnel(format!("TLS handshake with {} failed: {}", addr, e)))?;
 
     let mut request = Vec::with_capacity(56 + 2 + 1 + 1 + 1 + 256 + 2 + 2);
     request.extend_from_slice(password_hex(&config.password).as_bytes());
@@ -282,14 +290,87 @@ async fn open(
     // No server reply: the stream is a raw pipe from here. Do not read
     // anything — the next byte belongs to the tunnelled session.
 
-    tracing::debug!("Trojan tunnel established to {}:{} (cmd {})", host, port, command);
+    DIAL_COUNT.fetch_add(1, Ordering::Relaxed);
+    LAST_ACTIVITY_EPOCH.store(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+        Ordering::Relaxed,
+    );
+
+    tracing::debug!("Gate tunnel established to {}:{} (cmd {})", host, port, command);
     Ok(Box::new(tls))
+}
+
+/// Result of an *authenticated* tunnel probe.
+///
+/// The gate protocol sends no status byte, so a TLS handshake alone proves
+/// nothing about the account: a removed/expired key falls back to the server's
+/// camouflage web server and still completes TLS. This probe opens a real
+/// tunnelled HTTP request and inspects the response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthProbe {
+    /// The tunnelled request completed with a normal HTTP response.
+    Ok,
+    /// The server answered like its camouflage site: the key was refused
+    /// (expired, removed, or over quota).
+    Rejected,
+    /// TCP/TLS could not be established.
+    Unreachable,
+}
+
+/// End-to-end check: authenticate, open a tunnelled request to a tiny,
+/// whitelisted endpoint, and read the status line.
+///
+/// `www.gstatic.com/generate_204` is used because it is already in the domain
+/// list, returns no body (204) and is cheap enough to run on a user action and
+/// on a slow background cadence. The 400/403 camouflage response is how a
+/// refused key is distinguished from a working tunnel.
+pub async fn probe_auth(config: &GateConfig) -> AuthProbe {
+    const PROBE_HOST: &str = "www.gstatic.com";
+    const PROBE_PATH: &str = "/generate_204";
+    const READ_TIMEOUT: Duration = Duration::from_secs(6);
+
+    let mut stream = match dial(config, PROBE_HOST, 80).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            tracing::debug!("Tunnel probe could not connect: {}", e);
+            return AuthProbe::Unreachable;
+        }
+    };
+
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: HaioBypass/health\r\nConnection: close\r\n\r\n",
+        PROBE_PATH, PROBE_HOST
+    );
+    if stream.write_all(request.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+        return AuthProbe::Unreachable;
+    }
+
+    let mut buf = [0u8; 512];
+    let read = match tokio::time::timeout(READ_TIMEOUT, stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => n,
+        _ => return AuthProbe::Unreachable,
+    };
+    let head = String::from_utf8_lossy(&buf[..read]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok());
+
+    match status {
+        Some(200..=399) => AuthProbe::Ok,
+        Some(_) => AuthProbe::Rejected,
+        None => AuthProbe::Unreachable,
+    }
 }
 
 /// Cheap liveness probe for the health monitor: TCP connect + TLS handshake
 /// against the configured server, then drop the connection. Validates
 /// reachability and certificate validity without opening a tunnelled session.
-pub async fn probe(config: &TrojanConfig) -> bool {
+pub async fn probe(config: &GateConfig) -> bool {
     let addr = format!("{}:{}", config.server, config.port);
     let tcp = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
         Ok(Ok(tcp)) => tcp,
@@ -357,7 +438,7 @@ mod tests {
 
     #[test]
     fn request_header_shape() {
-        let config = TrojanConfig {
+        let config = GateConfig {
             password: "pw".into(),
             server: "example.com".into(),
             port: 443,

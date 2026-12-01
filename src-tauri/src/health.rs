@@ -1,10 +1,35 @@
 use std::time::Duration;
 
+use serde::Serialize;
 use tokio::net::TcpStream;
 
-use crate::config::TrojanConfig;
+use crate::config::GateConfig;
+use crate::gate::client::AuthProbe;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// A single, honest answer to "is the bypass working?".
+///
+/// The old UI reduced everything to `tunnelOk`, which was true whenever a TLS
+/// handshake succeeded — including for an expired or removed key, because the
+/// server falls back to its camouflage site. Tickets described this as
+/// «متصل است ولی هیچ سایتی باز نمی‌شود». Every state below names the actual
+/// fault so the UI and the support bundle can say it out loud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    /// Local proxy up, tunnelled request authenticated and completed.
+    Connected,
+    /// Local proxy up, TLS up, but the server refused the key (expired,
+    /// removed, quota exhausted) and answered as its camouflage site.
+    AuthRejected,
+    /// Server unreachable: DNS, TCP, TLS or the tunnelled request failed.
+    ServerUnreachable,
+    /// The local listener is not running (crashed port, second instance, ...).
+    ProxyDown,
+    /// No access key configured.
+    NoConfig,
+}
 
 pub async fn check_proxy_health(
     http_proxy_port: u16,
@@ -24,39 +49,104 @@ pub async fn check_proxy_health(
     (ok, http_proxy_port)
 }
 
-/// Whether the configured Trojan server is reachable and its certificate
-/// still validates. With the in-process client there is no local SOCKS port
-/// to poll — the server itself is the thing that can be up or down.
-pub async fn check_tunnel_health(config: &TrojanConfig) -> bool {
-    crate::trojan::client::probe(config).await
+/// Cheap reachability check: TCP + TLS only. Kept for callers that must not
+/// spend quota (the 30-second monitor), and for a fast "server is down" hint.
+pub async fn check_tunnel_health(config: &GateConfig) -> bool {
+    crate::gate::client::probe(config).await
 }
 
-pub async fn check_trojan_health(
+/// Shallow health: local listener + TLS reachability. Used by the 30-second
+/// monitor; the deep authenticated probe runs on a slower cadence.
+pub async fn check_gate_health(
     http_proxy_port: u16,
-    trojan_config: Option<&TrojanConfig>,
-) -> TrojanHealthResult {
-    // Run both probes concurrently: the local port check is cheap, but the
-    // TLS probe can take up to a few seconds on a bad link. Sequential checks
-    // made the UI wait for the sum of both timeouts.
+    gate_config: Option<&GateConfig>,
+) -> GateHealthResult {
     let http_probe = check_proxy_health(http_proxy_port, &[]);
     let tunnel_probe = async {
-        match trojan_config {
+        match gate_config {
             Some(cfg) => check_tunnel_health(cfg).await,
-            // No credentials means we cannot prove the tunnel works.
             None => false,
         }
     };
     let ((http_ok, _), tunnel_ok) = tokio::join!(http_probe, tunnel_probe);
 
-    TrojanHealthResult {
+    let state = match (http_ok, tunnel_ok, gate_config.is_some()) {
+        (_, _, false) => ConnectionState::NoConfig,
+        (false, _, _) => ConnectionState::ProxyDown,
+        (true, false, _) => ConnectionState::ServerUnreachable,
+        // A handshake success is not proof of authentication; the deep probe
+        // upgrades this to Connected or AuthRejected.
+        (true, true, _) => ConnectionState::Connected,
+    };
+
+    GateHealthResult {
         http_proxy_ok: http_ok,
         tunnel_ok,
-        all_healthy: http_ok && tunnel_ok,
+        authenticated: None,
+        state,
+        all_healthy: state == ConnectionState::Connected,
     }
 }
 
-pub struct TrojanHealthResult {
+/// Deep health: proves the account can actually pass traffic end to end.
+/// Costs one tiny tunnelled request, so call it on user action, on enable and
+/// every few minutes — never on the 30-second monitor.
+pub async fn check_gate_health_deep(
+    http_proxy_port: u16,
+    gate_config: Option<&GateConfig>,
+) -> GateHealthResult {
+    let (http_ok, _) = check_proxy_health(http_proxy_port, &[]).await;
+
+    let Some(cfg) = gate_config else {
+        return GateHealthResult {
+            http_proxy_ok: http_ok,
+            tunnel_ok: false,
+            authenticated: None,
+            state: ConnectionState::NoConfig,
+            all_healthy: false,
+        };
+    };
+
+    let probe = crate::gate::client::probe_auth(cfg).await;
+    let (tunnel_ok, authenticated, state) = match probe {
+        AuthProbe::Ok => (true, Some(true), ConnectionState::Connected),
+        AuthProbe::Rejected => (true, Some(false), ConnectionState::AuthRejected),
+        AuthProbe::Unreachable => (false, None, ConnectionState::ServerUnreachable),
+    };
+    let state = if !http_ok { ConnectionState::ProxyDown } else { state };
+
+    GateHealthResult {
+        http_proxy_ok: http_ok,
+        tunnel_ok,
+        authenticated,
+        state,
+        all_healthy: state == ConnectionState::Connected,
+    }
+}
+
+pub struct GateHealthResult {
     pub http_proxy_ok: bool,
     pub tunnel_ok: bool,
+    /// `Some(false)` means the server refused the key; `None` means the probe
+    /// could not reach that decision.
+    pub authenticated: Option<bool>,
+    pub state: ConnectionState,
     pub all_healthy: bool,
+}
+
+impl GateHealthResult {
+    /// Human-readable Persian explanation for the UI and support bundles.
+    pub fn message(&self) -> &'static str {
+        match self.state {
+            ConnectionState::Connected => "اتصال از تونل عبور می‌کند",
+            ConnectionState::AuthRejected => {
+                "کلید پذیرفته نشد: منقضی شده، حذف شده یا حجم تمام شده است"
+            }
+            ConnectionState::ServerUnreachable => {
+                "به سرور تونل نمی‌رسیم؛ احتمالاً مسیر اینترنت بین‌الملل قطع است"
+            }
+            ConnectionState::ProxyDown => "پروکسی محلی بالا نیست؛ پورت اشغال شده است",
+            ConnectionState::NoConfig => "کلید اتصال تنظیم نشده است",
+        }
+    }
 }

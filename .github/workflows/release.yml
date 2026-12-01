@@ -255,3 +255,20 @@ jobs:
           gh release edit ${{ github.ref_name }} --repo haioco/haiopass --draft=false
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # The check that would have caught the dead 2.0.6 links: after the release is
+  # published and mirrored to the self-hosted download root, every manifest URL
+  # must answer 200 with the expected version. Enable by setting the repository
+  # variable DOWNLOAD_MIRROR_URL (e.g. https://my.haio.ir/downloads/haiopass).
+  downloads-smoke:
+    needs: publish
+    if: vars.DOWNLOAD_MIRROR_URL != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the public download surface
+        env:
+          MIRROR_URL: ${{ vars.DOWNLOAD_MIRROR_URL }}
+          EXPECTED_VERSION: ${{ github.ref_name }}
+        run: |
+          EXPECTED_VERSION="${EXPECTED_VERSION#v}" bash scripts/smoke-downloads.sh

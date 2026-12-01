@@ -18,4 +18,5 @@ src-tauri/gen/schemas/
 src-tauri/WebView2FixedRuntime/
 src-tauri/WebView2FixedRuntime109/
 resources/webview2/
+dist-win/
 !resources/webview2/.gitkeep

@@ -1,6 +1,6 @@
-//! Trojan UDP framing and SOCKS5 UDP datagram helpers.
+//! Gate UDP framing and SOCKS5 UDP datagram helpers.
 //!
-//! A Trojan UDP relay session is a normal TLS stream whose payload is a
+//! A gate UDP relay session is a normal TLS stream whose payload is a
 //! sequence of datagram frames:
 //!
 //! ```text

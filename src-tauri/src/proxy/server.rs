@@ -7,8 +7,8 @@ use tokio::sync::{Notify, RwLock};
 use super::pac;
 use super::router::DomainRouter;
 use super::socks;
-use crate::config::TrojanConfig;
-use crate::trojan::manager::SharedTrojanConfig;
+use crate::config::GateConfig;
+use crate::gate::manager::SharedGateConfig;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Larger than tokio's 8 KiB default: the tunnel carries TLS records and
@@ -19,19 +19,19 @@ pub struct ProxyServer {
     handle: Option<tokio::task::JoinHandle<()>>,
     port: u16,
     router: Arc<DomainRouter>,
-    trojan_config: SharedTrojanConfig,
+    gate_config: SharedGateConfig,
     running: Arc<RwLock<bool>>,
     notify: Arc<Notify>,
     pac_cache: Arc<RwLock<Option<String>>>,
 }
 
 impl ProxyServer {
-    pub fn new(port: u16, router: DomainRouter, trojan_config: SharedTrojanConfig) -> Self {
+    pub fn new(port: u16, router: DomainRouter, gate_config: SharedGateConfig) -> Self {
         Self {
             handle: None,
             port,
             router: Arc::new(router),
-            trojan_config,
+            gate_config,
             running: Arc::new(RwLock::new(false)),
             notify: Arc::new(Notify::new()),
             pac_cache: Arc::new(RwLock::new(None)),
@@ -65,7 +65,7 @@ impl ProxyServer {
         *self.running.write().await = true;
 
         let router = self.router.clone();
-        let trojan_config = self.trojan_config.clone();
+        let gate_config = self.gate_config.clone();
         let running = self.running.clone();
         let port = self.port;
         let notify = self.notify.clone();
@@ -83,12 +83,12 @@ impl ProxyServer {
                             Ok((stream, _)) => {
                                 let _ = stream.set_nodelay(true);
                                 let router = router.clone();
-                                let trojan_config = trojan_config.clone();
+                                let gate_config = gate_config.clone();
                                 let pac_cache = pac_cache.clone();
                                 tokio::spawn(handle_connection(
                                     stream,
                                     router,
-                                    trojan_config,
+                                    gate_config,
                                     port,
                                     pac_cache,
                                 ));
@@ -121,18 +121,18 @@ impl ProxyServer {
 
 /// Read the live tunnel configuration and open a tunnelled connection.
 /// Preserves the one-retry semantics the old SOCKS5 dialer had.
-async fn dial_trojan(
-    trojan_config: &SharedTrojanConfig,
+async fn dial_gate(
+    gate_config: &SharedGateConfig,
     host: &str,
     port: u16,
-) -> crate::error::Result<crate::trojan::client::TrojanStream> {
-    let config: TrojanConfig = trojan_config.read().await.clone().ok_or_else(|| {
+) -> crate::error::Result<crate::gate::client::GateStream> {
+    let config: GateConfig = gate_config.read().await.clone().ok_or_else(|| {
         crate::error::HaioError::Proxy(
             "Tunnel is not connected — no server credentials are set".into(),
         )
     })?;
 
-    match crate::trojan::client::dial(&config, host, port).await {
+    match crate::gate::client::dial(&config, host, port).await {
         Ok(stream) => Ok(stream),
         Err(e) => {
             tracing::warn!(
@@ -142,12 +142,12 @@ async fn dial_trojan(
                 e
             );
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let config: TrojanConfig = trojan_config.read().await.clone().ok_or_else(|| {
+            let config: GateConfig = gate_config.read().await.clone().ok_or_else(|| {
                 crate::error::HaioError::Proxy(
                     "Tunnel is not connected — no server credentials are set".into(),
                 )
             })?;
-            crate::trojan::client::dial(&config, host, port).await
+            crate::gate::client::dial(&config, host, port).await
         }
     }
 }
@@ -155,7 +155,7 @@ async fn dial_trojan(
 async fn handle_connection(
     stream: tokio::net::TcpStream,
     router: Arc<DomainRouter>,
-    trojan_config: SharedTrojanConfig,
+    gate_config: SharedGateConfig,
     pac_port: u16,
     pac_cache: Arc<RwLock<Option<String>>>,
 ) {
@@ -221,7 +221,7 @@ async fn handle_connection(
         let mut stream = stream;
 
         if router.should_proxy(&host) {
-            match dial_trojan(&trojan_config, &host, port).await {
+            match dial_gate(&gate_config, &host, port).await {
                 Ok(remote) => {
                     relay_connect(
                         stream,
@@ -279,7 +279,7 @@ async fn handle_connection(
     let mut stream = stream;
 
     if router.should_proxy(&host) {
-        match dial_trojan(&trojan_config, &host, port).await {
+        match dial_gate(&gate_config, &host, port).await {
             Ok(mut remote) => {
                 if let Err(e) = remote.write_all(&request.payload).await {
                     tracing::warn!("Tunnel write {}:{} failed: {}", host, port, e);

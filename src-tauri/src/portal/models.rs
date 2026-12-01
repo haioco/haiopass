@@ -255,7 +255,9 @@ pub struct MemberApi {
     #[serde(default, deserialize_with = "de_opt_string")]
     pub password: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
-    pub trojan_url: Option<String>,
+    // Wire name is fixed by the panel API contract.
+    #[serde(rename = "trojan_url")]
+    pub access_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -296,7 +298,9 @@ pub struct AccountApi {
     #[serde(default, deserialize_with = "de_opt_string")]
     pub password: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
-    pub trojan_url: Option<String>,
+    // Wire name is fixed by the panel API contract.
+    #[serde(rename = "trojan_url")]
+    pub access_url: Option<String>,
     #[serde(default, deserialize_with = "de_f64")]
     pub usage_percent: f64,
     #[serde(default)]
@@ -522,7 +526,9 @@ pub struct EnrollmentApi {
     #[serde(default, deserialize_with = "de_string")]
     pub ca_chain: String,
     #[serde(default, deserialize_with = "de_string")]
-    pub trojan_url: String,
+    // Wire name is fixed by the panel API contract.
+    #[serde(rename = "trojan_url")]
+    pub access_url: String,
     #[serde(default)]
     pub credential: Option<EnrollmentCredentialApi>,
     #[serde(default)]
@@ -728,7 +734,7 @@ pub struct MemberView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub trojan_url: Option<String>,
+    pub access_url: Option<String>,
 }
 
 impl MemberView {
@@ -751,8 +757,8 @@ impl MemberView {
             } else {
                 None
             },
-            trojan_url: if include_credential {
-                member.trojan_url.clone()
+            access_url: if include_credential {
+                member.access_url.clone()
             } else {
                 None
             },
@@ -778,7 +784,7 @@ pub struct AccountDetailView {
     #[serde(flatten)]
     pub base: AccountView,
     pub password: String,
-    pub trojan_url: String,
+    pub access_url: String,
     pub usage_percent: f64,
     pub pending_reserves: Vec<ReserveView>,
     pub projected_expired_at: Option<String>,
@@ -1204,7 +1210,7 @@ impl AccountDetailView {
         Self {
             base,
             password: account.password.clone().unwrap_or_default(),
-            trojan_url: account.trojan_url.clone().unwrap_or_default(),
+            access_url: account.access_url.clone().unwrap_or_default(),
             usage_percent: usage_percent.clamp(0.0, 100.0),
             pending_reserves: account
                 .pending_reserves
@@ -1394,7 +1400,7 @@ mod tests {
             package_name: "HaioGate 100GB".into(),
             status: "active".into(),
             password: Some("pw".into()),
-            trojan_url: Some("trojan://pw@host:443#HaioGate".into()),
+            access_url: Some("trojan://pw@host:443#HaioGate".into()),
             included_users: Some(2),
             members: vec![MemberApi {
                 id: "m1".into(),
@@ -1422,12 +1428,12 @@ mod tests {
             id: "m1".into(),
             username: "u_m1".into(),
             password: Some("member-pw".into()),
-            trojan_url: Some("trojan://member-pw@host:443".into()),
+            access_url: Some("trojan://member-pw@host:443".into()),
             ..Default::default()
         };
         let view = MemberView::from_api(&member, true);
         assert_eq!(view.password.as_deref(), Some("member-pw"));
-        assert!(view.trojan_url.is_some());
+        assert!(view.access_url.is_some());
     }
 
     #[test]
@@ -1454,7 +1460,7 @@ mod tests {
         assert!(view.device_lock);
         // Locked members never carry a credential in a list response.
         assert!(view.password.is_none());
-        assert!(view.trojan_url.is_none());
+        assert!(view.access_url.is_none());
     }
 
     #[test]
@@ -1499,7 +1505,7 @@ mod tests {
         let result = EnrollmentApi {
             certificate: "cert".into(),
             ca_chain: "ca".into(),
-            trojan_url: "trojan://pw@host:443".into(),
+            access_url: "trojan://pw@host:443".into(),
             credential: Some(EnrollmentCredentialApi {
                 server: "host".into(),
                 port: 443,

@@ -1,6 +1,6 @@
 //! Shared holder for the active tunnel configuration.
 //!
-//! With the in-process Trojan client (`client.rs`) there is no child process
+//! With the in-process gate client (`client.rs`) there is no child process
 //! to start, watch or kill. What the manager used to do — extract a binary,
 //! spawn it, restart it — reduces to: which server credentials are live right
 //! now. Holding them behind an `Arc<RwLock>` means every proxied connection
@@ -11,17 +11,17 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
-use crate::config::TrojanConfig;
+use crate::config::GateConfig;
 
 /// The shared configuration handle consumed by the proxy server.
-pub type SharedTrojanConfig = Arc<RwLock<Option<TrojanConfig>>>;
+pub type SharedGateConfig = Arc<RwLock<Option<GateConfig>>>;
 
 #[derive(Default)]
-pub struct TrojanManager {
-    config: SharedTrojanConfig,
+pub struct TunnelManager {
+    config: SharedGateConfig,
 }
 
-impl TrojanManager {
+impl TunnelManager {
     pub fn new() -> Self {
         Self {
             config: Arc::new(RwLock::new(None)),
@@ -30,12 +30,12 @@ impl TrojanManager {
 
     /// The handle the proxy server dials with. Cloning is cheap; the value
     /// behind it is whatever `set`/`clear` last installed.
-    pub fn shared_config(&self) -> SharedTrojanConfig {
+    pub fn shared_config(&self) -> SharedGateConfig {
         self.config.clone()
     }
 
     /// Make `config` the live tunnel configuration for all new connections.
-    pub async fn set(&self, config: TrojanConfig) {
+    pub async fn set(&self, config: GateConfig) {
         tracing::info!(
             "Tunnel configuration set (server {}:{})",
             config.server,

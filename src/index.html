@@ -426,6 +426,15 @@
             <span class="preset-action" id="googlePresetAction">Add</span>
           </button>
 
+          <button class="preset-card" id="googleAiPreset" type="button" aria-describedby="googleAiPresetDesc">
+            <span class="preset-logo" aria-hidden="true">AI</span>
+            <span class="preset-copy">
+              <strong data-i18n="bypassPresetGoogleAi">Google AI through the tunnel</strong>
+              <small id="googleAiPresetDesc" data-i18n="bypassPresetGoogleAiDesc">If Gemini, AI Studio or Flow shows a country/403 error, remove those domains from the direct list.</small>
+            </span>
+            <span class="preset-action" id="googleAiPresetAction">Fix</span>
+          </button>
+
           <form class="add-row" id="bypassForm">
             <input
               type="text"
@@ -518,10 +527,20 @@
             <div class="card setup-card" id="setupCard">
               <p class="setup-desc" data-i18n="setupDesc">The proxy needs the cloud engine running locally. Click to install and start it.</p>
               <button class="btn primary" id="btnSetup" type="button" data-i18n="installStart">Install Engine &amp; Start</button>
-              <div id="trojanStatus" class="setup-status hidden">
+              <div id="gateStatus" class="setup-status hidden">
                 <span class="conn-dot connected"></span>
-                <span id="trojanStatusText">Running</span>
+                <span id="gateStatusText">Running</span>
               </div>
+            </div>
+          </div>
+
+          <div class="settings-group">
+            <span class="group-label" data-i18n="diagnosticsSection">Diagnostics</span>
+            <div class="card">
+              <p class="setup-desc" data-i18n="diagnosticsHint">If the app says connected but nothing opens, copy this report and send it to support.</p>
+              <button class="btn primary sm" id="btnCopyDiagnostics" type="button" data-i18n="copyDiagnostics">Copy diagnostics report</button>
+              <button class="btn ghost sm" id="btnRepairNetwork" type="button" data-i18n="networkRepair">Repair Windows networking (winnat)</button>
+              <small class="setup-desc" data-i18n="networkRepairHint">If you see error 10013 or a reserved port, run this as administrator.</small>
             </div>
           </div>
 

@@ -3,7 +3,7 @@ use std::fmt;
 #[derive(Debug)]
 pub enum HaioError {
     Config(String),
-    Trojan(String),
+    Tunnel(String),
     DomainFetch(String),
     Proxy(String),
     OsProxy(String),
@@ -18,7 +18,7 @@ impl fmt::Display for HaioError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HaioError::Config(msg) => write!(f, "Config error: {}", msg),
-            HaioError::Trojan(msg) => write!(f, "Trojan error: {}", msg),
+            HaioError::Tunnel(msg) => write!(f, "HaioGate tunnel error: {}", msg),
             HaioError::DomainFetch(msg) => write!(f, "Domain fetch error: {}", msg),
             HaioError::Proxy(msg) => write!(f, "Proxy error: {}", msg),
             HaioError::OsProxy(msg) => write!(f, "OS proxy error: {}", msg),

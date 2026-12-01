@@ -18,11 +18,11 @@ pub async fn emit_status_update(
 
 /// `running` now means "tunnel configuration is live" — there is no child
 /// process and therefore no PID to report.
-pub async fn emit_trojan_status(
+pub async fn emit_tunnel_status(
     app_handle: &tauri::AppHandle,
     running: bool,
 ) {
-    let _ = app_handle.emit("trojan:status", serde_json::json!({
+    let _ = app_handle.emit("tunnel:status", serde_json::json!({
         "running": running,
     }));
 }

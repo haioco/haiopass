@@ -279,7 +279,7 @@ pub async fn portal_cancel_pending(
 /* Apply config                                                       */
 /* ------------------------------------------------------------------ */
 
-/// Fetch the account detail in Rust, parse `trojan_url`, save it and mark the
+/// Fetch the account detail in Rust, parse `access_url`, save it and mark the
 /// config source as HaioGate. The proxy is never enabled implicitly.
 #[tauri::command]
 pub async fn portal_apply_config(
@@ -295,13 +295,13 @@ pub async fn portal_apply_config(
             "این اکانت فقط با ثبت دستگاه کار می‌کند. برای اتصال، دستگاه را ثبت کنید.",
         ));
     }
-    if detail.trojan_url.trim().is_empty() {
+    if detail.access_url.trim().is_empty() {
         return Err(PortalError::new(
             codes::INVALID_INPUT,
             "لینک اتصال این اکانت معتبر نیست. با پشتیبانی تماس بگیرید.",
         ));
     }
-    let parsed = crate::config::trojan_url::parse_trojan_url(&detail.trojan_url).ok_or_else(|| {
+    let parsed = crate::config::access_url::parse_access_url(&detail.access_url).ok_or_else(|| {
         PortalError::new(
             codes::INVALID_INPUT,
             "لینک اتصال این اکانت معتبر نیست. با پشتیبانی تماس بگیرید.",
@@ -315,8 +315,8 @@ pub async fn portal_apply_config(
     let (server, port, enabled) = {
         let mut config = state.config.write().await;
         let state_mut = config.get_mut();
-        state_mut.trojan_url = detail.trojan_url.clone();
-        state_mut.trojan_config = Some(crate::config::TrojanConfig {
+        state_mut.access_url = detail.access_url.clone();
+        state_mut.gate_config = Some(crate::config::GateConfig {
             password: parsed.password.clone(),
             server: parsed.server.clone(),
             port: parsed.port,
@@ -336,9 +336,9 @@ pub async fn portal_apply_config(
     // If the tunnel is already running, swap the credentials in place instead
     // of asking the user to toggle. Enabling the proxy itself stays manual.
     if enabled {
-        if let Some(tc) = state.config.read().await.get().trojan_config.clone() {
-            let trojan = state.trojan.read().await;
-            trojan.set(tc).await;
+        if let Some(tc) = state.config.read().await.get().gate_config.clone() {
+            let gate = state.tunnel.read().await;
+            gate.set(tc).await;
         }
     }
 
@@ -393,7 +393,7 @@ fn enrollment_result_view(
     view
 }
 
-/// Persist the certificate metadata and install the certificate-bound Trojan
+/// Persist the certificate metadata and install the certificate-bound gate
 /// config. Called only after a successful enroll response, so a failed or
 /// offline attempt never leaves a partial config on disk.
 async fn apply_enrollment(
@@ -415,7 +415,7 @@ async fn apply_enrollment(
     } else {
         credential.sni.trim().to_string()
     };
-    let trojan_config = crate::config::TrojanConfig {
+    let gate_config = crate::config::GateConfig {
         password: credential.password.clone(),
         server: server.to_string(),
         port: credential.port as u16,
@@ -428,8 +428,8 @@ async fn apply_enrollment(
         let state_mut = config.get_mut();
         // No bearer link is stored for a locked credential: the link alone
         // cannot connect and would only invite sharing.
-        state_mut.trojan_url = String::new();
-        state_mut.trojan_config = Some(trojan_config.clone());
+        state_mut.access_url = String::new();
+        state_mut.gate_config = Some(gate_config.clone());
         state_mut.device_certificate = Some(meta.clone());
         state_mut.config_source = crate::config::ConfigSource::Haiogate;
         state_mut.haiogate_account_id = Some(account_id.to_string());
@@ -441,8 +441,8 @@ async fn apply_enrollment(
     };
 
     if enabled {
-        let trojan = state.trojan.read().await;
-        trojan.set(trojan_config).await;
+        let gate = state.tunnel.read().await;
+        gate.set(gate_config).await;
     }
     Ok(())
 }
@@ -512,13 +512,13 @@ pub(crate) async fn clear_local_device_identity(
         let state_mut = config.get_mut();
         state_mut.device_certificate = None;
         let bound = state_mut
-            .trojan_config
+            .gate_config
             .as_ref()
             .map(|tc| tc.device_identity_id.as_deref() == Some(meta.identity_id.as_str()))
             .unwrap_or(false);
         if bound {
-            state_mut.trojan_url = String::new();
-            state_mut.trojan_config = None;
+            state_mut.access_url = String::new();
+            state_mut.gate_config = None;
             state_mut.config_source = crate::config::ConfigSource::Manual;
             state_mut.haiogate_account_id = None;
         }

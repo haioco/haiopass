@@ -36,8 +36,8 @@ const appContent = $('appContent');
 const themeToggle = $('themeToggle');
 const themeSegmented = $('themeSegmented');
 const btnSetup = $('btnSetup');
-const trojanStatus = $('trojanStatus');
-const trojanStatusText = $('trojanStatusText');
+const gateStatus = $('gateStatus');
+const gateStatusText = $('gateStatusText');
 const appVersion = $('appVersion');
 const updateBanner = $('updateBanner');
 const updateText = $('updateText');
@@ -57,16 +57,17 @@ const shareWarnCancel = $('shareWarnCancel');
 const btnDeleteConfig = $('btnDeleteConfig');
 const googlePreset = $('googlePreset');
 const googlePresetAction = $('googlePresetAction');
+const googleAiPreset = $('googleAiPreset');
+const googleAiPresetAction = $('googleAiPresetAction');
 const onboardingReturnBtn = $('onboardingReturnBtn');
 
 const LANG_KEY = 'haiobypass:lang';
 
-// Curated Google web domains that are safe to route directly. AI and Cloud
-// endpoints (gemini.google.com, aistudio.google.com, generativelanguage...)
-// stay on the tunnel so anti-sanction services keep working.
+// Curated Google web domains that are safe to route directly. Identity
+// endpoints (accounts., apis.) are deliberately NOT here: Google ties the
+// sign-in session to the client IP, so routing them direct made Gemini and
+// Flow answer 403 / "not available in your country".
 const GOOGLE_PRESET_DOMAINS = Object.freeze([
-  'accounts.google.com',
-  'apis.google.com',
   'books.google.com',
   'calendar.google.com',
   'docs.google.com',
@@ -85,12 +86,24 @@ const GOOGLE_PRESET_DOMAINS = Object.freeze([
   'maps.google.com',
   'news.google.com',
   'photos.google.com',
-  'play.google.com',
   'scholar.google.com',
   'sheets.google.com',
   'slides.google.com',
   'translate.google.com',
   'www.google.com',
+]);
+// Domains that must travel through the tunnel for Google AI sign-in to work.
+// The "Fix Google AI" action removes them from the direct list (a leftover
+// from older versions that added accounts./apis. automatically).
+const GOOGLE_AI_CRITICAL_DOMAINS = Object.freeze([
+  'accounts.google.com',
+  'apis.google.com',
+  'aistudio.google.com',
+  'flow.google.com',
+  'gemini.google.com',
+  'generativelanguage.googleapis.com',
+  'labs.google',
+  'notebooklm.google.com',
 ]);
 const VALID_TABS = ['home', 'haiogate', 'bypass', 'settings'];
 const CONN_KEY = {
@@ -114,7 +127,7 @@ let deleteTimer = null;
 let forgetArmed = false;
 let forgetTimer = null;
 let toastTimer = null;
-let trojanRunning = false;
+let gateRunning = false;
 let needsProxyConsent = false;
 let currentTab = 'home';
 let configSource = 'manual';
@@ -171,7 +184,7 @@ function setLanguage(lang) {
   if (pendingUpdate) renderUpdateBanner();
   renderBypassDomains(bypassDomains);
   renderConfigStatus();
-  updateTrojanUI();
+  updateGateUI();
   resetDeleteButton();
   resetForgetButton();
 
@@ -598,17 +611,37 @@ async function runHealthCheck() {
 
   try {
     const res = await invoke('test_connection');
-    if (res && res.httpProxyOk === false) {
-      setConn('failed', t.proxyDown);
-    } else if (res && res.tunnelOk === false) {
-      setConn('failed', t.failed);
-    } else if (res && res.ok) {
-      setConn('connected', t.connected);
+    const text = connectionMessage(res);
+    if (res && res.ok) {
+      setConn('connected', text);
+    } else if (res && res.state === 'proxy_down') {
+      setConn('failed', text);
     } else {
-      setConn('failed', t.failed);
+      setConn('failed', text);
     }
   } catch (_) {
     setConn('failed', t.failed);
+  }
+}
+
+// Map the backend's connection state to a human sentence. The state is the
+// honest answer: `connected` means an authenticated request actually traversed
+// the tunnel, not merely that a local socket is listening.
+function connectionMessage(res) {
+  const t = translations[currentLang];
+  switch (res && res.state) {
+    case 'connected':
+      return t.connected;
+    case 'auth_rejected':
+      return t.authRejected;
+    case 'server_unreachable':
+      return t.serverUnreachable;
+    case 'proxy_down':
+      return t.proxyDown;
+    case 'no_config':
+      return t.failed;
+    default:
+      return res && res.ok ? t.connected : t.failed;
   }
 }
 
@@ -641,13 +674,13 @@ function parseAccessKey(uri) {
 async function loadConfig() {
   try {
     const state = await invoke('get_state');
-    if (state.trojanUrl) {
-      configInput.value = state.trojanUrl;
+    if (state.accessUrl) {
+      configInput.value = state.accessUrl;
       if (typeof state.configSource === 'string') configSource = state.configSource;
       haiogateAccountId = state.haiogateAccountId || null;
       deviceIdentity = state.deviceCertificate || null;
       syncPortalActiveConfig();
-      const parsed = parseAccessKey(state.trojanUrl);
+      const parsed = parseAccessKey(state.accessUrl);
       if (parsed) {
         parsedConfig = parsed;
         window.appHasConfig = true;
@@ -662,7 +695,7 @@ async function loadConfig() {
       window.appHasConfig = false;
       parsedConfig = null;
       setConfigStatus(translations[currentLang].invalidConfig, false);
-    } else if (state.trojanConfig && state.trojanConfig.server) {
+    } else if (state.gateConfig && state.gateConfig.server) {
       // Device-lock credential: there is no bearer URL to show or copy, only
       // the structured config installed by enrollment.
       configInput.value = '';
@@ -671,10 +704,10 @@ async function loadConfig() {
       deviceIdentity = state.deviceCertificate || null;
       syncPortalActiveConfig();
       parsedConfig = {
-        password: state.trojanConfig.password,
-        server: state.trojanConfig.server,
-        port: Number(state.trojanConfig.port) || 443,
-        sni: state.trojanConfig.sni || state.trojanConfig.server,
+        password: state.gateConfig.password,
+        server: state.gateConfig.server,
+        port: Number(state.gateConfig.port) || 443,
+        sni: state.gateConfig.sni || state.gateConfig.server,
         raw: '',
       };
       window.appHasConfig = true;
@@ -722,7 +755,7 @@ saveConfigBtn.addEventListener('click', async () => {
   saveConfigBtn.disabled = true;
 
   try {
-    const res = await invoke('save_config', { trojanUrl: parsed.raw });
+    const res = await invoke('save_config', { accessUrl: parsed.raw });
     if (!res || !res.success) {
       setConfigStatus(t.saveFailed, false);
       showError(t.saveFailed);
@@ -779,13 +812,13 @@ function askShareWarning() {
   });
 }
 
-async function currentTrojanUrl() {
+async function currentAccessUrl() {
   if (configInput.value && parseAccessKey(configInput.value)) {
     return configInput.value.trim();
   }
   try {
     const state = await invoke('get_state');
-    return typeof state.trojanUrl === 'string' ? state.trojanUrl : '';
+    return typeof state.accessUrl === 'string' ? state.accessUrl : '';
   } catch (_) {
     return '';
   }
@@ -798,7 +831,7 @@ btnCopyConfig?.addEventListener('click', async () => {
     showError(translations[currentLang].hgDeviceNoLink);
     return;
   }
-  const link = await currentTrojanUrl();
+  const link = await currentAccessUrl();
   if (!link) {
     showError(translations[currentLang].hgNoConfig);
     return;
@@ -856,8 +889,8 @@ btnDeleteConfig.addEventListener('click', async () => {
       statServer.textContent = '\u2014';
       setConn('off', t.proxyOff);
       btnSetup.disabled = true;
-      trojanRunning = false;
-      updateTrojanUI();
+      gateRunning = false;
+      updateGateUI();
       setConfigStatus('', null);
       renderActiveConfigBadge({});
       renderDeviceSettings({});
@@ -990,17 +1023,17 @@ portInput.addEventListener('change', async () => {
   }
 });
 
-function updateTrojanUI() {
+function updateGateUI() {
   const t = translations[currentLang];
-  if (trojanRunning) {
+  if (gateRunning) {
     btnSetup.textContent = t.running;
     btnSetup.disabled = true;
-    trojanStatus.classList.remove('hidden');
-    trojanStatusText.textContent = t.engineRunning;
+    gateStatus.classList.remove('hidden');
+    gateStatusText.textContent = t.engineRunning;
   } else {
     btnSetup.textContent = t.installStart;
     btnSetup.disabled = !parsedConfig;
-    trojanStatus.classList.add('hidden');
+    gateStatus.classList.add('hidden');
   }
 }
 
@@ -1009,9 +1042,9 @@ btnSetup.addEventListener('click', async () => {
   setLoading(true, t.connecting);
 
   try {
-    const res = await invoke('connect_trojan');
+    const res = await invoke('connect_gate');
     if (res && res.success) {
-      trojanRunning = true;
+      gateRunning = true;
     } else {
       showError(res?.error || t.connectFailed);
     }
@@ -1019,7 +1052,7 @@ btnSetup.addEventListener('click', async () => {
     showError(String(error) || t.connectFailed);
   } finally {
     setLoading(false);
-    updateTrojanUI();
+    updateGateUI();
   }
 });
 
@@ -1043,6 +1076,16 @@ function updateGooglePreset() {
   googlePresetAction.textContent = allAdded
     ? t.bypassPresetAdded
     : t.bypassPresetAdd.replace('{n}', String(missing.length));
+
+  if (googleAiPreset && googleAiPresetAction) {
+    const stillDirect = GOOGLE_AI_CRITICAL_DOMAINS.filter((domain) =>
+      bypassDomains.includes(domain)
+    );
+    googleAiPreset.disabled = stillDirect.length === 0;
+    googleAiPresetAction.textContent = stillDirect.length
+      ? t.bypassPresetFix.replace('{n}', String(stillDirect.length))
+      : t.bypassPresetAdded;
+  }
 }
 
 function bypassEmptyState(message, hint) {
@@ -1216,6 +1259,34 @@ googlePreset.addEventListener('click', async () => {
   }
 });
 
+// One click undoes the old preset's damage: accounts.google.com and
+// apis.google.com never belong on the direct list when Gemini/Flow must work.
+if (googleAiPreset) {
+  googleAiPreset.addEventListener('click', async () => {
+    const t = translations[currentLang];
+    const remaining = bypassDomains.filter(
+      (domain) => !GOOGLE_AI_CRITICAL_DOMAINS.includes(domain)
+    );
+    if (remaining.length === bypassDomains.length) return;
+
+    googleAiPreset.disabled = true;
+    try {
+      const res = await invoke('set_bypass_domains', { domains: remaining });
+      showError(null);
+      showNotice(t.bypassPresetFixed);
+      if (Array.isArray(res?.domains)) {
+        renderBypassDomains(res.domains);
+      } else {
+        await loadBypassDomains();
+      }
+    } catch (error) {
+      showError(String(error) || t.bypassPresetFailed);
+    } finally {
+      updateGooglePreset();
+    }
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Domain refresh                                                      */
 /* ------------------------------------------------------------------ */
@@ -1310,23 +1381,26 @@ listen('update:available', (data) => {
   renderUpdateBanner();
 });
 
-listen('trojan:status', (data) => {
-  trojanRunning = Boolean(data.running);
-  updateTrojanUI();
+listen('tunnel:status', (data) => {
+  gateRunning = Boolean(data.running);
+  updateGateUI();
 });
 
 listen('health:check', (data) => {
   if (!toggle.checked || needsProxyConsent) return;
   const t = translations[currentLang];
   if (data.ok) {
-    setConn('connected', t.connected);
-  } else if (data.httpProxyOk === false) {
-    setConn('failed', t.proxyDown);
-  } else if (data.tunnelOk === false) {
-    setConn('failed', t.failed);
+    setConn('connected', connectionMessage(data));
   } else {
-    setConn('checking', t.checking);
+    setConn('failed', connectionMessage(data));
   }
+});
+
+// The backend moved to a free port because the configured one was taken or
+// reserved by Windows. Tell the user; their browser/PAC is already updated.
+listen('port:changed', (data) => {
+  const t = translations[currentLang];
+  showNotice(t.portMoved.replace('{port}', String(data.httpPort)));
 });
 
 listen('domains:updated', () => {

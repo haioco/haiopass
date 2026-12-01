@@ -22,7 +22,7 @@ use crate::device::DeviceError;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceCertificate {
-    /// Keyring account name and the `TrojanConfig::device_identity_id` value.
+    /// Keyring account name and the `GateConfig::device_identity_id` value.
     pub identity_id: String,
     #[serde(default)]
     pub account_id: Option<String>,

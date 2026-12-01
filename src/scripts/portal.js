@@ -7,7 +7,7 @@
 // - Payment always opens in the system browser (Rust command), never a WebView.
 // - No account data, credential or config link is written to localStorage.
 //
-// Guest mode is derived, not stored: `!loggedIn && state.trojanUrl`. This
+// Guest mode is derived, not stored: `!loggedIn && state.accessUrl`. This
 // module never touches the keyring itself; it only asks Rust for a session.
 
 import { invoke, listen } from './invoke.js';
@@ -1400,10 +1400,10 @@ function renderDetail() {
 
     const linkRow = el('div', 'hg-panel-row');
     linkRow.appendChild(el('span', null, t('hgCopyLink')));
-    linkRow.appendChild(el('strong', 'mono hg-link-mask', maskLink(detail.trojanUrl)));
+    linkRow.appendChild(el('strong', 'mono hg-link-mask', maskLink(detail.accessUrl)));
     linkRow.appendChild(
       button(t('hgCopy'), 'btn ghost sm', () =>
-        copyText(detail.trojanUrl, 'hgCopyLinkWarn')
+        copyText(detail.accessUrl, 'hgCopyLinkWarn')
       )
     );
     credCard.appendChild(linkRow);
@@ -1573,13 +1573,13 @@ function memberCredentialBox(member) {
     box.appendChild(passRow);
   }
 
-  if (member.trojanUrl) {
+  if (member.accessUrl) {
     const linkRow = el('div', 'hg-panel-row');
     linkRow.appendChild(el('span', null, t('hgCopyLink')));
-    linkRow.appendChild(el('strong', 'mono hg-link-mask', maskLink(member.trojanUrl)));
+    linkRow.appendChild(el('strong', 'mono hg-link-mask', maskLink(member.accessUrl)));
     linkRow.appendChild(
       button(t('hgCopy'), 'btn ghost sm', () =>
-        copyText(member.trojanUrl, 'hgMemberCredentialWarning')
+        copyText(member.accessUrl, 'hgMemberCredentialWarning')
       )
     );
     box.appendChild(linkRow);
@@ -1673,7 +1673,7 @@ function renderMembers() {
   } else {
     primary.appendChild(
       button(t('hgCopy'), 'btn ghost sm', () =>
-        copyText(detail.trojanUrl, 'hgCopyLinkWarn')
+        copyText(detail.accessUrl, 'hgCopyLinkWarn')
       )
     );
   }

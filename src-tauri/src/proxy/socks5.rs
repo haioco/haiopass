@@ -3,8 +3,8 @@
 //! The HTTP proxy cannot carry UDP (PAC and system proxy settings are
 //! TCP-only), so UDP-capable applications get a SOCKS5 endpoint instead:
 //!
-//! - `CONNECT` opens a normal Trojan TCP session (same path as the HTTP proxy)
-//! - `UDP ASSOCIATE` opens a Trojan UDP relay session and pipes datagrams in
+//! - `CONNECT` opens a normal gate TCP session (same path as the HTTP proxy)
+//! - `UDP ASSOCIATE` opens a gate UDP relay session and pipes datagrams in
 //!   both directions using the framing in `proxy::udp`
 //!
 //! The listener binds `127.0.0.1` only and requires no authentication, which
@@ -21,10 +21,10 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Notify, RwLock, Semaphore};
 
 use super::udp::{self, MAX_DATAGRAM, SocksAddress};
-use crate::config::TrojanConfig;
+use crate::config::GateConfig;
 use crate::error::{HaioError, Result};
-use crate::trojan::client::{self, TrojanStream};
-use crate::trojan::manager::SharedTrojanConfig;
+use crate::gate::client::{self, GateStream};
+use crate::gate::manager::SharedGateConfig;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Idle sessions are closed: UDP has no close handshake, so a vanished client
@@ -39,17 +39,17 @@ const CMD_UDP_ASSOCIATE: u8 = 0x03;
 pub struct Socks5Server {
     handle: Option<tokio::task::JoinHandle<()>>,
     port: u16,
-    trojan_config: SharedTrojanConfig,
+    gate_config: SharedGateConfig,
     running: Arc<RwLock<bool>>,
     notify: Arc<Notify>,
 }
 
 impl Socks5Server {
-    pub fn new(port: u16, trojan_config: SharedTrojanConfig) -> Self {
+    pub fn new(port: u16, gate_config: SharedGateConfig) -> Self {
         Self {
             handle: None,
             port,
-            trojan_config,
+            gate_config,
             running: Arc::new(RwLock::new(false)),
             notify: Arc::new(Notify::new()),
         }
@@ -69,7 +69,7 @@ impl Socks5Server {
             .map_err(|e| HaioError::Proxy(format!("Failed to bind SOCKS5 {}: {}", addr, e)))?;
 
         *self.running.write().await = true;
-        let trojan_config = self.trojan_config.clone();
+        let gate_config = self.gate_config.clone();
         let running = self.running.clone();
         let notify = self.notify.clone();
 
@@ -89,7 +89,7 @@ impl Socks5Server {
                             }
                         };
                         let _ = stream.set_nodelay(true);
-                        let config = trojan_config.clone();
+                        let config = gate_config.clone();
                         let permits = permits.clone();
                         tokio::spawn(async move {
                             let Ok(_permit) = permits.try_acquire_owned() else {
@@ -119,7 +119,7 @@ impl Socks5Server {
     }
 }
 
-async fn handle_client(mut stream: TcpStream, config: SharedTrojanConfig) -> Result<()> {
+async fn handle_client(mut stream: TcpStream, config: SharedGateConfig) -> Result<()> {
     // Greeting: VER, NMETHODS, METHODS; only "no authentication" is offered,
     // and the listener is loopback-only.
     let mut head = [0u8; 2];
@@ -230,30 +230,30 @@ async fn read_address(stream: &mut TcpStream, atyp: u8) -> Result<SocksAddress> 
     }
 }
 
-async fn current_config(trojan_config: &SharedTrojanConfig) -> Result<TrojanConfig> {
-    trojan_config.read().await.clone().ok_or_else(|| {
+async fn current_config(gate_config: &SharedGateConfig) -> Result<GateConfig> {
+    gate_config.read().await.clone().ok_or_else(|| {
         HaioError::Proxy("Tunnel is not connected — no server credentials are set".into())
     })
 }
 
 async fn dial_with_retry(
-    trojan_config: &SharedTrojanConfig,
+    gate_config: &SharedGateConfig,
     host: &str,
     port: u16,
-) -> Result<TrojanStream> {
-    let config = current_config(trojan_config).await?;
+) -> Result<GateStream> {
+    let config = current_config(gate_config).await?;
     match client::dial(&config, host, port).await {
         Ok(stream) => Ok(stream),
         Err(e) => {
             tracing::warn!("Tunnel dial to {}:{} failed once, retrying: {}", host, port, e);
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let config = current_config(trojan_config).await?;
+            let config = current_config(gate_config).await?;
             client::dial(&config, host, port).await
         }
     }
 }
 
-async fn relay_tcp(mut client: TcpStream, tunnel: TrojanStream) -> Result<()> {
+async fn relay_tcp(mut client: TcpStream, tunnel: GateStream) -> Result<()> {
     let (mut client_read, mut client_write) = client.split();
     let (mut tunnel_read, mut tunnel_write) = tokio::io::split(tunnel);
     let mut to_tunnel = vec![0u8; BUFFER_SIZE];
@@ -288,9 +288,9 @@ async fn relay_tcp(mut client: TcpStream, tunnel: TrojanStream) -> Result<()> {
     Ok(())
 }
 
-async fn run_udp_association(mut control: TcpStream, config: &SharedTrojanConfig) -> Result<()> {
-    let trojan_config = current_config(config).await?;
-    let tunnel = client::dial_udp(&trojan_config).await?;
+async fn run_udp_association(mut control: TcpStream, config: &SharedGateConfig) -> Result<()> {
+    let gate_config = current_config(config).await?;
+    let tunnel = client::dial_udp(&gate_config).await?;
 
     let udp = UdpSocket::bind("127.0.0.1:0").await?;
     let local = udp.local_addr()?;

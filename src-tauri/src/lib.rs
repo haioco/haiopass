@@ -1,6 +1,6 @@
 pub mod app;
 pub mod config;
-pub mod trojan;
+pub mod gate;
 pub mod domains;
 pub mod proxy;
 pub mod osproxy;
@@ -13,6 +13,7 @@ pub mod error;
 pub mod webview_check;
 pub mod portal;
 pub mod device;
+pub mod netfix;
 
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -24,7 +25,7 @@ pub struct AppState {
     pub proxy: Arc<RwLock<Option<proxy::server::ProxyServer>>>,
     /// Loopback SOCKS5 listener used for UDP-capable applications.
     pub socks5: Arc<RwLock<Option<proxy::socks5::Socks5Server>>>,
-    pub trojan: Arc<RwLock<trojan::manager::TrojanManager>>,
+    pub tunnel: Arc<RwLock<gate::manager::TunnelManager>>,
     pub domains: Arc<RwLock<domains::store::DomainStore>>,
     pub os_proxy: Arc<RwLock<osproxy::OsProxy>>,
     pub app_proxy: Arc<RwLock<appproxy::AppProxyRegistry>>,
@@ -69,10 +70,26 @@ pub fn run() {
         prev_hook(info);
     }));
 
-    let config = config::Store::load().unwrap_or_else(|e| {
+    let mut config = config::Store::load().unwrap_or_else(|e| {
         tracing::warn!("Failed to load config, using defaults: {}", e);
         config::Store::new()
     });
+
+    // One-time cleanup: revision 1 of the Google "direct" preset added the
+    // identity endpoints to the bypass list. Google then saw the Iranian IP
+    // during sign-in and Gemini/Flow answered 403. Remove exactly those two
+    // entries once; the user can still add them back manually.
+    if config.get().preset_revision < 2 {
+        let before = config.get().bypass_domains.len();
+        config.get_mut().bypass_domains.retain(|domain| {
+            domain != "accounts.google.com" && domain != "apis.google.com"
+        });
+        config.get_mut().preset_revision = 2;
+        if before != config.get().bypass_domains.len() {
+            tracing::info!("Removed Google identity domains from the direct list");
+        }
+        let _ = config.save();
+    }
 
     // Remove dropped payloads from versions ≤ 2.0.3. The in-process client
     // extracts nothing; a stale haio-proxy.exe left in the config dir is
@@ -107,7 +124,7 @@ pub fn run() {
         config: Arc::new(RwLock::new(config)),
         proxy: Arc::new(RwLock::new(None)),
         socks5: Arc::new(RwLock::new(None)),
-        trojan: Arc::new(RwLock::new(trojan::manager::TrojanManager::new())),
+        tunnel: Arc::new(RwLock::new(gate::manager::TunnelManager::new())),
         domains: Arc::new(RwLock::new(domains::store::DomainStore::new())),
         os_proxy: Arc::new(RwLock::new(osproxy::OsProxy::new())),
         app_proxy: Arc::new(RwLock::new(appproxy::AppProxyRegistry::new())),
@@ -121,6 +138,15 @@ pub fn run() {
     let window_state = state.clone();
 
     let started = tauri::Builder::default()
+        // Registered before every other plugin: a second launch must surface
+        // the running window, never start a competing local proxy.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
@@ -129,6 +155,9 @@ pub fn run() {
             app::commands::disable_proxy,
             app::commands::get_status,
             app::commands::test_connection,
+            app::commands::network_diagnostics,
+            app::commands::repair_winnat,
+            app::commands::collect_diagnostics,
             app::commands::save_config,
             app::commands::delete_config,
             app::commands::get_state,
@@ -136,7 +165,7 @@ pub fn run() {
             app::commands::add_bypass_domain,
             app::commands::remove_bypass_domain,
             app::commands::set_bypass_domains,
-            app::commands::connect_trojan,
+            app::commands::connect_gate,
             app::commands::get_presets,
             app::commands::toggle_preset,
             app::commands::refresh_domains,

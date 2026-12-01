@@ -10,14 +10,63 @@ pub async fn enable_proxy(
     app_handle: tauri::AppHandle,
 ) -> Result<serde_json::Value, String> {
     let state = app_handle.state::<std::sync::Arc<AppState>>();
-    let config = state.config.read().await;
-    let http_port = config.get().http_proxy_port;
-    let presets = config.get().enabled_presets.clone();
-    let cached = config.get().cached_domains.clone();
-    let bypass_domains = config.get().bypass_domains.clone();
-    let proxy_consent = config.get().proxy_consent;
-    let block_quic = config.get().block_quic;
-    drop(config);
+    let (configured_http_port, configured_socks_port) = {
+        let config = state.config.read().await;
+        (config.get().http_proxy_port, config.get().proxy_port)
+    };
+    let presets = {
+        let config = state.config.read().await;
+        config.get().enabled_presets.clone()
+    };
+    let (cached, bypass_domains, proxy_consent, block_quic) = {
+        let config = state.config.read().await;
+        let s = config.get();
+        (
+            s.cached_domains.clone(),
+            s.bypass_domains.clone(),
+            s.proxy_consent,
+            s.block_quic,
+        )
+    };
+
+    // Port self-healing: a lingering instance, Hyper-V/WSL reservation or a
+    // third-party tool holding 11032 must not kill the session. Only pick a
+    // new port when *we* are not already listening on the configured one.
+    let mut http_port = configured_http_port;
+    let mut socks_port = configured_socks_port;
+    if state.proxy.read().await.is_none() {
+        let picked_http = crate::netfix::pick_port(configured_http_port, &[]);
+        let picked_socks =
+            crate::netfix::pick_port(configured_socks_port, &[picked_http]);
+        if picked_http != configured_http_port || picked_socks != configured_socks_port {
+            http_port = picked_http;
+            socks_port = picked_socks;
+            {
+                let mut config = state.config.write().await;
+                config.get_mut().http_proxy_port = http_port;
+                config.get_mut().proxy_port = socks_port;
+                let _ = config.save();
+            }
+            tracing::warn!(
+                "Local ports moved: HTTP {} -> {}, SOCKS {} -> {}",
+                configured_http_port,
+                http_port,
+                configured_socks_port,
+                socks_port
+            );
+            let report = crate::netfix::port_report(http_port);
+            let _ = app_handle.emit(
+                "port:changed",
+                serde_json::json!({
+                    "previousHttpPort": configured_http_port,
+                    "httpPort": http_port,
+                    "previousSocksPort": configured_socks_port,
+                    "socksPort": socks_port,
+                    "diagnostics": report,
+                }),
+            );
+        }
+    }
 
     // 1. Determine domains (cache → fallback)
     let domains = if cached.is_empty() {
@@ -31,19 +80,19 @@ pub async fn enable_proxy(
     {
         let tc = {
             let config = state.config.read().await;
-            config.get().trojan_config.clone()
+            config.get().gate_config.clone()
         };
         if let Some(tc) = tc {
-            let trojan = state.trojan.read().await;
-            trojan.set(tc).await;
+            let gate = state.tunnel.read().await;
+            gate.set(tc).await;
         }
     }
 
     // Emit tunnel status
     {
-        let trojan = state.trojan.read().await;
-        let running = trojan.is_connected().await;
-        crate::app::events::emit_trojan_status(&app_handle, running).await;
+        let gate = state.tunnel.read().await;
+        let running = gate.is_connected().await;
+        crate::app::events::emit_tunnel_status(&app_handle, running).await;
     }
 
     // 3. Start the local HTTP proxy
@@ -51,7 +100,7 @@ pub async fn enable_proxy(
         let mut proxy = state.proxy.write().await;
         if proxy.is_none() {
             let router = proxy::router::DomainRouter::new(domains.clone(), bypass_domains.clone());
-            let shared_config = state.trojan.read().await.shared_config();
+            let shared_config = state.tunnel.read().await.shared_config();
             let server = proxy::server::ProxyServer::new(http_port, router, shared_config);
             *proxy = Some(server);
         }
@@ -66,13 +115,9 @@ pub async fn enable_proxy(
     // PAC/system proxy settings cannot carry UDP; applications that speak
     // SOCKS5 use this endpoint for both TCP and UDP.
     {
-        let socks_port = {
-            let config = state.config.read().await;
-            config.get().proxy_port
-        };
         let mut socks5 = state.socks5.write().await;
         if socks5.is_none() {
-            let shared_config = state.trojan.read().await.shared_config();
+            let shared_config = state.tunnel.read().await.shared_config();
             *socks5 = Some(proxy::socks5::Socks5Server::new(socks_port, shared_config));
         }
         if let Some(s) = socks5.as_mut() {
@@ -213,10 +258,10 @@ pub async fn disable_proxy(
 
     // Deactivate the in-process tunnel
     {
-        let trojan = state.trojan.read().await;
-        trojan.clear().await;
+        let gate = state.tunnel.read().await;
+        gate.clear().await;
     }
-    crate::app::events::emit_trojan_status(&app_handle, false).await;
+    crate::app::events::emit_tunnel_status(&app_handle, false).await;
 
     // Remove sentinel
     remove_sentinel();
@@ -277,15 +322,17 @@ pub async fn get_status(
 pub async fn test_connection(
     state: tauri::State<'_, std::sync::Arc<AppState>>,
 ) -> Result<serde_json::Value, String> {
-    let (http_port, trojan_config) = {
+    let (http_port, gate_config) = {
         let config = state.config.read().await;
         let state = config.get();
-        (state.http_proxy_port, state.trojan_config.clone())
+        (state.http_proxy_port, state.gate_config.clone())
     };
 
-    // Check the tunnel as well as the local port. Checking only the local
-    // port reported "connected" even when the remote server was unreachable.
-    let health = crate::health::check_trojan_health(http_port, trojan_config.as_ref()).await;
+    // Check the tunnel end to end as well as the local port. Checking only the
+    // local port reported "connected" even when the remote server was
+    // unreachable; a TLS-only probe reported "connected" for an expired key.
+    let health =
+        crate::health::check_gate_health_deep(http_port, gate_config.as_ref()).await;
 
     Ok(serde_json::json!({
         "ok": health.all_healthy,
@@ -293,6 +340,120 @@ pub async fn test_connection(
         "httpPort": http_port,
         "httpProxyOk": health.http_proxy_ok,
         "tunnelOk": health.tunnel_ok,
+        "authenticated": health.authenticated,
+        "state": health.state,
+        "message": health.message(),
+        "tunneledConnections": crate::gate::client::DIAL_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+        "lastActivityEpoch": crate::gate::client::LAST_ACTIVITY_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
+    }))
+}
+
+#[tauri::command]
+pub async fn network_diagnostics(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+) -> Result<serde_json::Value, String> {
+    let (http_port, socks_port) = {
+        let config = state.config.read().await;
+        (config.get().http_proxy_port, config.get().proxy_port)
+    };
+    Ok(serde_json::json!({
+        "platform": std::env::consts::OS,
+        "http": crate::netfix::port_report(http_port),
+        "socks": crate::netfix::port_report(socks_port),
+        "updaterEndpoint": "https://my.haio.ir/downloads/haiopass/latest.json",
+    }))
+}
+
+/// Release Windows Hyper-V/WSL TCP reservations (10013 class). Requires
+/// elevation; the error text is shown verbatim in the UI.
+#[tauri::command]
+pub async fn repair_winnat() -> Result<serde_json::Value, String> {
+    let log = crate::netfix::repair_winnat()?;
+    Ok(serde_json::json!({ "success": true, "log": log }))
+}
+
+/// One-click support bundle. Contains everything support used to ask for over
+/// six messages: versions, ports (including Windows reservations), config
+/// shape, domain-list freshness, quota-independent tunnel state and counters.
+/// Never contains the access key, tokens, or device private material.
+#[tauri::command]
+pub async fn collect_diagnostics(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+) -> Result<serde_json::Value, String> {
+    let (http_port, socks_port, enabled, gate_config, config_source, domain_count,
+         bypass_count, presets, last_fetch, using_fallback, haiogate_account_id) = {
+        let config = state.config.read().await;
+        let s = config.get();
+        (
+            s.http_proxy_port,
+            s.proxy_port,
+            s.enabled,
+            s.gate_config.clone(),
+            format!("{:?}", s.config_source),
+            s.cached_domains.len(),
+            s.bypass_domains.len(),
+            s.enabled_presets.clone(),
+            s.last_fetch,
+            s.using_fallback,
+            s.haiogate_account_id.clone(),
+        )
+    };
+
+    let health =
+        crate::health::check_gate_health_deep(http_port, gate_config.as_ref()).await;
+
+    let now = chrono::Local::now();
+    let report = serde_json::json!({
+        "generatedAt": now.to_rfc3339(),
+        "appVersion": app_handle.package_info().version.to_string(),
+        "platform": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "enabled": enabled,
+        "configSource": config_source,
+        "haiogateAccountId": haiogate_account_id,
+        "ports": {
+            "http": crate::netfix::port_report(http_port),
+            "socks": crate::netfix::port_report(socks_port),
+        },
+        "domains": {
+            "count": domain_count,
+            "bypassCount": bypass_count,
+            "usingFallback": using_fallback,
+            "lastFetch": last_fetch,
+            "presets": presets,
+            "presetRevision": 2,
+        },
+        "connection": {
+            "state": health.state,
+            "message": health.message(),
+            "httpProxyOk": health.http_proxy_ok,
+            "tunnelOk": health.tunnel_ok,
+            "authenticated": health.authenticated,
+            "tunneledConnections": crate::gate::client::DIAL_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+            "lastActivityEpoch": crate::gate::client::LAST_ACTIVITY_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
+        },
+        // Server name/port only: the password stays out of the bundle.
+        "gate": gate_config.map(|cfg| serde_json::json!({
+            "server": cfg.server,
+            "port": cfg.port,
+            "sni": cfg.sni,
+            "deviceIdentity": cfg.device_identity_id.is_some(),
+        })),
+    });
+
+    let dir = config::Store::config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!(
+        "diagnostics-{}.json",
+        now.format("%Y%m%d-%H%M%S")
+    ));
+    let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    std::fs::write(&path, &text).map_err(|e| e.to_string())?;
+
+    Ok(serde_json::json!({
+        "path": path.to_string_lossy(),
+        "report": text,
     }))
 }
 
@@ -300,9 +461,9 @@ pub async fn test_connection(
 pub async fn save_config(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, std::sync::Arc<AppState>>,
-    trojan_url: String,
+    access_url: String,
 ) -> Result<serde_json::Value, String> {
-    let parsed = crate::config::trojan_url::parse_trojan_url(&trojan_url)
+    let parsed = crate::config::access_url::parse_access_url(&access_url)
         .ok_or("Invalid access key")?;
 
     // A manually pasted key is never certificate-bound: delete any enrolled
@@ -317,8 +478,8 @@ pub async fn save_config(
     .await;
 
     let mut config = state.config.write().await;
-    config.get_mut().trojan_url = trojan_url;
-    config.get_mut().trojan_config = Some(config::TrojanConfig {
+    config.get_mut().access_url = access_url;
+    config.get_mut().gate_config = Some(config::GateConfig {
         password: parsed.password,
         server: parsed.server,
         port: parsed.port,
@@ -333,19 +494,19 @@ pub async fn save_config(
 
     // If the tunnel is running, swap in the new credentials immediately.
     let enabled = config.get().enabled;
-    let saved = config.get().trojan_config.clone();
+    let saved = config.get().gate_config.clone();
     drop(config);
     if enabled {
         if let Some(tc) = saved {
-            let trojan = state.trojan.read().await;
-            trojan.set(tc).await;
+            let gate = state.tunnel.read().await;
+            gate.set(tc).await;
         }
     }
 
     Ok(serde_json::json!({
         "success": true,
-        "server": state.config.read().await.get().trojan_config.as_ref().map(|c| c.server.clone()),
-        "port": state.config.read().await.get().trojan_config.as_ref().map(|c| c.port),
+        "server": state.config.read().await.get().gate_config.as_ref().map(|c| c.server.clone()),
+        "port": state.config.read().await.get().gate_config.as_ref().map(|c| c.port),
     }))
 }
 
@@ -371,8 +532,8 @@ pub async fn delete_config(
     .await;
 
     let mut config = state.config.write().await;
-    config.get_mut().trojan_url = String::new();
-    config.get_mut().trojan_config = None;
+    config.get_mut().access_url = String::new();
+    config.get_mut().gate_config = None;
     config.get_mut().config_source = config::ConfigSource::Manual;
     config.get_mut().haiogate_account_id = None;
     config.get_mut().device_certificate = None;
@@ -494,29 +655,29 @@ pub async fn set_bypass_domains(
 }
 
 /// Activate the in-process tunnel with the saved credentials. Kept as a
-/// distinct command (previously `install_and_start_trojan`) so the UI's
+/// distinct command (previously installed a child proxy) so the UI's
 /// "connect" affordance keeps working; there is nothing to install any more.
 #[tauri::command]
-pub async fn connect_trojan(
+pub async fn connect_gate(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, std::sync::Arc<AppState>>,
 ) -> Result<serde_json::Value, String> {
     let tc = {
         let config = state.config.read().await;
-        config.get().trojan_config.clone()
+        config.get().gate_config.clone()
     };
     let tc = tc.ok_or("No access key saved. Save a key first.")?;
 
     {
-        let trojan = state.trojan.read().await;
-        trojan.set(tc).await;
+        let gate = state.tunnel.read().await;
+        gate.set(tc).await;
     }
 
     let running = {
-        let trojan = state.trojan.read().await;
-        trojan.is_connected().await
+        let gate = state.tunnel.read().await;
+        gate.is_connected().await
     };
-    crate::app::events::emit_trojan_status(&app_handle, running).await;
+    crate::app::events::emit_tunnel_status(&app_handle, running).await;
 
     Ok(serde_json::json!({ "success": true }))
 }
@@ -751,8 +912,8 @@ pub async fn quit_and_cleanup(state: std::sync::Arc<AppState>) -> Result<(), Str
     let mut app_proxy = state.app_proxy.write().await;
     app_proxy.clear_all().await.map_err(|e| e.to_string())?;
 
-    let trojan = state.trojan.read().await;
-    trojan.clear().await;
+    let gate = state.tunnel.read().await;
+    gate.clear().await;
 
     remove_sentinel();
 
@@ -806,17 +967,19 @@ fn start_health_monitor(
         interval.tick().await; // consume immediate first tick
 
         let mut consecutive_failures: u32 = 0;
+        let mut ticks: u32 = 0;
 
         loop {
             interval.tick().await;
+            ticks = ticks.wrapping_add(1);
 
             // Get current configuration
-            let (http_port, enabled, trojan_config) = {
+            let (http_port, enabled, gate_config) = {
                 let config = state.config.read().await;
                 (
                     config.get().http_proxy_port,
                     config.get().enabled,
-                    config.get().trojan_config.clone(),
+                    config.get().gate_config.clone(),
                 )
             };
 
@@ -824,36 +987,46 @@ fn start_health_monitor(
                 break;
             }
 
-            let health =
-                crate::health::check_trojan_health(http_port, trojan_config.as_ref()).await;
+            // Deep (authenticated) probe every 5 minutes; the 30-second tick
+            // stays cheap so an idle session does not burn quota. The deep
+            // result is what distinguishes a refused key from a working
+            // tunnel, and it is also refreshed on every manual test.
+            let health = if ticks.is_multiple_of(10) {
+                crate::health::check_gate_health_deep(http_port, gate_config.as_ref()).await
+            } else {
+                crate::health::check_gate_health(http_port, gate_config.as_ref()).await
+            };
+            let payload = serde_json::json!({
+                "ok": health.all_healthy,
+                "httpPort": http_port,
+                "httpProxyOk": health.http_proxy_ok,
+                "tunnelOk": health.tunnel_ok,
+                "authenticated": health.authenticated,
+                "state": health.state,
+                "message": health.message(),
+                "tunneledConnections": crate::gate::client::DIAL_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+                "lastActivityEpoch": crate::gate::client::LAST_ACTIVITY_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
+            });
 
             if health.all_healthy {
                 if consecutive_failures > 0 {
                     tracing::info!("Health check recovered after {} failures", consecutive_failures);
                 }
                 consecutive_failures = 0;
-                let _ = app_handle.emit("health:check", serde_json::json!({
-                    "ok": true,
-                    "httpPort": http_port,
-                    "httpProxyOk": true,
-                    "tunnelOk": true,
-                }));
+                let _ = app_handle.emit("health:check", payload);
             } else {
                 consecutive_failures += 1;
                 tracing::warn!(
-                    "Health check failed (http={}, tunnel={}, failures={})",
+                    "Health check failed (state={:?}, http={}, tunnel={}, failures={})",
+                    health.state,
                     health.http_proxy_ok,
                     health.tunnel_ok,
                     consecutive_failures
                 );
 
-                let _ = app_handle.emit("health:check", serde_json::json!({
-                    "ok": false,
-                    "httpPort": http_port,
-                    "httpProxyOk": health.http_proxy_ok,
-                    "tunnelOk": health.tunnel_ok,
-                    "consecutiveFailures": consecutive_failures,
-                }));
+                let mut payload = payload;
+                payload["consecutiveFailures"] = serde_json::json!(consecutive_failures);
+                let _ = app_handle.emit("health:check", payload);
 
                 // No silent auto-restart: with an in-process client there is
                 // no process to respawn, and restart-on-failure is itself a
@@ -862,6 +1035,8 @@ fn start_health_monitor(
                 if consecutive_failures >= 2 {
                     let _ = app_handle.emit("health:failed", serde_json::json!({
                         "consecutiveFailures": consecutive_failures,
+                        "state": health.state,
+                        "message": health.message(),
                     }));
                 }
             }

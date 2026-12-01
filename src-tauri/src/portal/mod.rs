@@ -1119,7 +1119,7 @@ mod tests {
         assert!(created.invite.is_some());
         // Locked create never exposes a credential.
         assert!(created.member.password.is_none());
-        assert!(created.member.trojan_url.is_none());
+        assert!(created.member.access_url.is_none());
     }
 
     #[test]
@@ -1146,7 +1146,7 @@ mod tests {
         let created = parse_member_create(value).expect("legacy create");
         assert!(!created.invite_required);
         assert_eq!(created.member.password.as_deref(), Some("pw"));
-        assert!(created.member.trojan_url.is_some());
+        assert!(created.member.access_url.is_some());
     }
 
     #[tokio::test]
@@ -1189,7 +1189,7 @@ mod tests {
             r#"{
                 "certificate":"-----BEGIN CERTIFICATE-----\nleaf\n-----END CERTIFICATE-----\n",
                 "ca_chain":"-----BEGIN CERTIFICATE-----\nca\n-----END CERTIFICATE-----\n",
-                "trojan_url":"trojan://pw@tahrim.haiocloud.com:443?sni=tahrim.haiocloud.com",
+                "access_url":"trojan://pw@tahrim.haiocloud.com:443?sni=tahrim.haiocloud.com",
                 "credential":{"server":"tahrim.haiocloud.com","port":443,"sni":"tahrim.haiocloud.com","password":"pw","username":"antisanction_x_m1"},
                 "package":{"id":"pkg","name":"HaioGate 100GB","traffic_bytes":107374182400},
                 "expires_at":"2026-12-15T14:30:00Z",

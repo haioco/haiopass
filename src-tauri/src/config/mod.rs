@@ -1,4 +1,4 @@
-pub mod trojan_url;
+pub mod access_url;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ const CONFIG_DIR: &str = ".haiobypass";
 const CONFIG_FILE: &str = "state.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TrojanConfig {
+pub struct GateConfig {
     pub password: String,
     pub server: String,
     pub port: u16,
@@ -42,10 +42,11 @@ pub struct State {
     pub proxy_port: u16,
     #[serde(default = "default_http_port")]
     pub http_proxy_port: u16,
-    #[serde(default)]
-    pub trojan_url: String,
-    #[serde(default)]
-    pub trojan_config: Option<TrojanConfig>,
+    // Legacy on-disk keys are accepted so an upgrade never loses a user's key.
+    #[serde(default, alias = "trojanUrl")]
+    pub access_url: String,
+    #[serde(default, alias = "trojanConfig")]
+    pub gate_config: Option<GateConfig>,
     #[serde(default)]
     pub cached_domains: Vec<String>,
     /// User-managed exclusions. These always route DIRECT, even when the
@@ -84,6 +85,10 @@ pub struct State {
     /// never serialized into this file.
     #[serde(default)]
     pub device_certificate: Option<crate::device::DeviceCertificate>,
+    /// One-time migrations applied to the direct list. `2` removed the Google
+    /// identity domains that broke Gemini/Flow sign-in.
+    #[serde(default)]
+    pub preset_revision: u32,
 }
 
 fn default_enabled() -> bool { false }
@@ -98,8 +103,8 @@ impl Default for State {
             enabled: false,
             proxy_port: 11031,
             http_proxy_port: 11032,
-            trojan_url: String::new(),
-            trojan_config: None,
+            access_url: String::new(),
+            gate_config: None,
             cached_domains: Vec::new(),
             bypass_domains: Vec::new(),
             last_fetch: None,
@@ -115,6 +120,7 @@ impl Default for State {
             config_source: ConfigSource::Manual,
             haiogate_account_id: None,
             device_certificate: None,
+            preset_revision: 0,
         }
     }
 }
@@ -219,8 +225,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_trojan_config_has_no_device_identity() {
-        let config: TrojanConfig = serde_json::from_str(
+    fn legacy_gate_config_has_no_device_identity() {
+        let config: GateConfig = serde_json::from_str(
             r#"{"password":"pw","server":"h","port":443,"sni":"h"}"#,
         )
         .unwrap();

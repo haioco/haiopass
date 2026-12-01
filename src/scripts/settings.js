@@ -144,6 +144,66 @@ window.addEventListener('app:language', () => {
   }
 });
 
+/* ------------------------------------------------------------------ */
+/* Diagnostics                                                         */
+/* ------------------------------------------------------------------ */
+
+const btnCopyDiagnostics = document.getElementById('btnCopyDiagnostics');
+const btnRepairNetwork = document.getElementById('btnRepairNetwork');
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_) {
+    // Tauri webviews without clipboard permission: fall back to a hidden
+    // textarea + execCommand, which works everywhere.
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    area.remove();
+    return ok;
+  }
+}
+
+if (btnCopyDiagnostics) {
+  btnCopyDiagnostics.addEventListener('click', async () => {
+    btnCopyDiagnostics.disabled = true;
+    try {
+      const result = await invoke('collect_diagnostics');
+      const text = result?.report || JSON.stringify(result, null, 2);
+      const copied = await copyText(text);
+      if (typeof window.showAppNotice === 'function') {
+        window.showAppNotice(copied ? t().copyDiagnosticsDone : result?.path || '');
+      }
+    } catch (error) {
+      reportError(String(error) || t().unknownError);
+    } finally {
+      btnCopyDiagnostics.disabled = false;
+    }
+  });
+}
+
+if (btnRepairNetwork) {
+  btnRepairNetwork.addEventListener('click', async () => {
+    btnRepairNetwork.disabled = true;
+    try {
+      await invoke('repair_winnat');
+      if (typeof window.showAppNotice === 'function') {
+        window.showAppNotice(t().networkRepairDone);
+      }
+    } catch (error) {
+      reportError(String(error) || t().unknownError);
+    } finally {
+      btnRepairNetwork.disabled = false;
+    }
+  });
+}
+
 // OS proxy consent: shown once before the first system proxy takeover.
 const consentModal = document.getElementById('consentModal');
 if (consentModal) {
