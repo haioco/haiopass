@@ -77,9 +77,9 @@
           </div>
         </div>
 
-        <div class="onboarding-divider"><span data-i18n="hgOr">یا</span></div>
+        <div class="onboarding-divider hidden" id="inviteDivider"><span data-i18n="hgOr">یا</span></div>
 
-        <div class="card onboarding-path invite-path" id="invitePathCard">
+        <div class="card onboarding-path invite-path hidden" id="invitePathCard">
           <div class="path-head">
             <span class="path-badge" data-i18n="hgGuest">مهمان</span>
             <span class="path-title" data-i18n="hgInvitePath">مهمان — لینک دعوت دارم</span>
@@ -199,10 +199,13 @@
             </div>
             <div class="hg-home-body">
               <strong id="homeHgName">—</strong>
+              <div class="hg-quota-track" id="homeHgBar" role="progressbar" aria-valuemin="0" aria-valuemax="100"><span id="homeHgFill"></span></div>
               <span class="hg-home-usage" id="homeHgUsage"></span>
+              <span class="hg-quota-meta" id="homeHgQuotaMeta"></span>
               <span class="hg-home-expiry" id="homeHgExpiry"></span>
             </div>
             <div class="hg-home-actions">
+              <button class="btn primary sm" id="homeHgRenew" type="button" data-i18n="hgRenew">تمدید</button>
               <button class="btn ghost sm" id="homeHgManage" type="button" data-i18n="hgManageAccount">مدیریت اکانت</button>
             </div>
           </div>
@@ -230,6 +233,17 @@
               <span class="quick-text">
                 <strong data-i18n="tabSettings">Settings</strong>
                 <small data-i18n="quickSettingsHint">Engine, port, presets</small>
+              </span>
+            </button>
+            <button class="quick-card" type="button" id="iosQrBtn">
+              <span class="quick-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14h1v1h-1zM14 20h1v1h-1zM18 18h3v3h-3z"/>
+                </svg>
+              </span>
+              <span class="quick-text">
+                <strong data-i18n="iosQrTitle">ورود آیفون</strong>
+                <small data-i18n="iosQrShort">اسکن QR در Streisand یا Happ</small>
               </span>
             </button>
           </div>
@@ -272,7 +286,7 @@
             </ul>
             <button class="btn primary block" id="hgLoginBtn" type="button" data-i18n="hgLoginWithMobile">ورود با شماره موبایل</button>
             <button class="btn ghost block" id="hgPlansBtn" type="button" data-i18n="hgViewPlans">مشاهده پلن‌ها</button>
-            <button class="btn ghost block" id="hgInviteGuestBtn" type="button" data-i18n="hgInvitePath">مهمان — لینک دعوت دارم</button>
+            <button class="btn ghost block hidden" id="hgInviteGuestBtn" type="button" data-i18n="hgInvitePath">مهمان — لینک دعوت دارم</button>
             <p class="hg-fine">
               <span data-i18n="hgGuestHint">مهمان هستید؟ لینک کانفیگ خود را از صفحه خانه وارد کنید.</span>
             </p>
@@ -380,8 +394,8 @@
               <button class="hg-back-btn" id="hgDetailBack" type="button" data-i18n-title="hgBack" data-i18n="hgBack">بازگشت</button>
             </div>
             <div id="hgDetailBody"></div>
-            <div class="hg-members-section" id="hgDetailMembers"></div>
-            <div class="hg-members-section" id="hgDetailInvites"></div>
+            <div class="hg-members-section hidden" id="hgDetailMembers"></div>
+            <div class="hg-members-section hidden" id="hgDetailInvites"></div>
             <div class="hg-detail-actions" id="hgDetailActions"></div>
           </div>
 
@@ -519,6 +533,13 @@
                 </div>
                 <input type="checkbox" id="quicBlockToggle" class="native-switch" />
               </label>
+              <label class="setting-row">
+                <div class="setting-copy">
+                  <span data-i18n="gamingMode">حالت بازی (UDP)</span>
+                  <small data-i18n="gamingModeDesc">نگه‌داشتن طولانی‌تر اتصال UDP برای بازی‌ها</small>
+                </div>
+                <input type="checkbox" id="gamingToggle" class="native-switch" />
+              </label>
             </div>
           </div>
 
@@ -594,6 +615,19 @@
       </button>
     </nav>
 
+
+    <div class="consent-modal hidden" id="iosQrModal" role="dialog" aria-modal="true" aria-labelledby="iosQrTitle">
+      <div class="consent-card hg-modal">
+        <span class="card-label" id="iosQrTitle" data-i18n="iosQrTitle">ورود آیفون</span>
+        <p data-i18n="iosQrHint">این کد را در Streisand، Shadowrocket یا Happ اسکن کنید. همان لینک واحد اکانت شماست؛ کاربر دومی ساخته نمی‌شود.</p>
+        <div class="qr-wrap"><canvas id="iosQrCanvas" width="220" height="220"></canvas></div>
+        <p class="hg-modal-note" data-i18n="iosQrNote">اگر اسکن نشد، لینک را کپی و دستی وارد کنید. در Happ گزینه TLS باید روشن باشد.</p>
+        <div class="consent-actions">
+          <button class="btn ghost" id="iosQrCopy" type="button" data-i18n="iosQrCopy">کپی لینک</button>
+          <button class="btn primary" id="iosQrClose" type="button" data-i18n="hgCancel">انصراف</button>
+        </div>
+      </div>
+    </div>
     <!-- Shahkar identity verification: required before buy/renew. The national
          code is sent once and cleared; it is never persisted. -->
     <div class="consent-modal hidden" id="shahkarModal" role="dialog" aria-modal="true" aria-labelledby="shahkarTitle">

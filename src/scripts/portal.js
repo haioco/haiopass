@@ -11,6 +11,7 @@
 // module never touches the keyring itself; it only asks Rust for a session.
 
 import { invoke, listen } from './invoke.js';
+import QRCode from 'qrcode';
 import { translations } from './i18n.js';
 import qrcode from 'qrcode-generator';
 
@@ -31,6 +32,9 @@ const SCREENS = {
   detail: 'hgDetail',
   packages: 'hgPackages',
 };
+
+// Team/member features are intentionally disabled until product enables them.
+const MULTI_USER_UI = false;
 
 const state = {
   session: { loggedIn: false, user: null, persistent: true, restoring: true },
@@ -985,7 +989,7 @@ function accountCard(account) {
       el('span', 'hg-chip ok', `${t('hgRenewReserved')} ×${account.pendingReservesCount}`)
     );
   }
-  if (account.includedUsers) {
+  if (MULTI_USER_UI && account.includedUsers) {
     chips.appendChild(el('span', 'hg-chip', tf('hgUsersCount', { n: account.includedUsers })));
   }
   if (account.deviceLock) {
@@ -1605,6 +1609,7 @@ function deviceMetaLine(device) {
 }
 
 function renderMembers() {
+  if (!MULTI_USER_UI) return;
   const container = $('hgDetailMembers');
   const detail = state.detail;
   if (!container || !detail) return;
@@ -1872,6 +1877,7 @@ function renderPendingInvites() {
 }
 
 function renderInvites() {
+  if (!MULTI_USER_UI) return;
   renderPendingInvites();
 }
 
@@ -2589,6 +2595,7 @@ async function renderHomeCard(configSource, accountId) {
 
   setText('homeHgName', account.packageName || '—');
   setText('homeHgUsage', account.usageDisplay || '');
+  updateHomeQuota(account);
   const days = daysLeft(account.expiredAt);
   setText(
     'homeHgExpiry',
@@ -2603,6 +2610,51 @@ async function renderHomeCard(configSource, accountId) {
       account.category === 'active' ? 'ok' : account.category === 'expired' ? 'warn' : 'bad'
     }`;
   }
+}
+
+
+function updateHomeQuota(account) {
+  const track = $('homeHgBar');
+  const fill = $('homeHgFill');
+  if (!track || !fill) return;
+  const used = Number(account.usageBytes) || 0;
+  const total = Number(account.totalTrafficBytes) || 0;
+  const raw = Number(account.usagePercent);
+  const percent = Number.isFinite(raw) && raw > 0 ? raw : total > 0 ? (used / total) * 100 : 0;
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  fill.style.width = `${clamped}%`;
+  track.className = `hg-quota-track${clamped >= 100 ? ' bad' : clamped >= 85 ? ' warn' : ''}`;
+  track.setAttribute('aria-valuenow', String(clamped));
+  const usedGb = used / 1e9;
+  const totalGb = total / 1e9;
+  setText(
+    'homeHgQuotaMeta',
+    total > 0
+      ? `${usedGb.toFixed(1)} / ${totalGb.toFixed(0)} GB · ${clamped}%`
+      : account.usageDisplay || ''
+  );
+  const renew = $('homeHgRenew');
+  if (renew) renew.classList.toggle('hidden', !account.id);
+}
+
+
+async function openIosQr() {
+  const account = state.accounts.find((item) => item.id === state.homeAccountId);
+  const link = account?.accessUrl || state.homeAccessUrl;
+  if (!link) {
+    window.showAppNotice ? window.showAppNotice(t('iosQrEmpty')) : null;
+    return;
+  }
+  state.homeAccessUrl = link;
+  const canvas = $('iosQrCanvas');
+  if (canvas) {
+    try {
+      await QRCode.toCanvas(canvas, link, { width: 220, margin: 1, errorCorrectionLevel: 'M' });
+    } catch (_) {
+      // Canvas failures should not block the manual copy path.
+    }
+  }
+  $('iosQrModal')?.classList.remove('hidden');
 }
 
 /* ------------------------------------------------------------------ */
@@ -2729,6 +2781,17 @@ function bindEvents() {
     render();
   });
   $('hgOrgConfirm')?.addEventListener('click', confirmOrg);
+
+  $('iosQrBtn')?.addEventListener('click', openIosQr);
+  $('iosQrClose')?.addEventListener('click', () => $('iosQrModal')?.classList.add('hidden'));
+  $('iosQrCopy')?.addEventListener('click', () => {
+    if (state.homeAccessUrl) copyText(state.homeAccessUrl, 'hgCopyLinkWarn');
+  });
+
+  $('homeHgRenew')?.addEventListener('click', () => {
+    const id = state.homeAccountId;
+    if (id) openPackages({ kind: 'renew', accountId: id });
+  });
 
   $('homeHgManage')?.addEventListener('click', async () => {
     if (typeof window.switchAppTab === 'function') window.switchAppTab('haiogate');

@@ -283,14 +283,16 @@ Task ids are on the Haio board; GitHub issues opened in `haioco/haiopass`.
 | Diagnostics bundle | b0bc1042 | **Done** — `collect_diagnostics`, settings button, password never included |
 | One download surface | b0bc1042 | **Partial** — updater prefers `my.haio.ir/downloads/haiopass`; `publish-mirror.sh` + `smoke-downloads.sh` + CI job added; **mirror not yet deployed** |
 | Signing / notarization | — | **Blocked** — needs SignPath account + `SIGNPATH_ENABLED` repository variable; CI gate already fails unsigned releases |
-| TUN mode + per-app routing | — | **Deferred** — multi-week; needs WinTun/utun drivers and a new router |
-| UDP/gaming hardening | — | **Deferred** — needs live game testing |
-| Quota & subscription UI | — | **Deferred** — portal already returns the fields; UI work is next |
+| TUN mode + per-app routing | 92603423 | **Partial** — per-app launch through the tunnel (`launch_app`, proxy env, Cursor/VS Code/Docker presets); a real TUN driver is still out of scope |
+| UDP/gaming hardening | 92603423 | **Done (code)** — gaming toggle: 512 UDP associations and 900s idle vs 5 min; live game QA still pending |
+| Quota & subscription UI | e820231e | **Done** — used/total bar, percent, days left and renew on the home card for the logged-in account |
 | Domain auto-learn loop | — | **Deferred** — needs a backend endpoint + privacy review |
-| iOS QR/link path | — | **Deferred** — docs + QR only |
-| Win7 / 32-bit / macOS matrix | — | **Partial** — win7 build config exists; decision still open |
+| iOS QR/link path | 20a5f273 | **Done** — QR modal with import steps for the existing single link (no native app) |
+| Win7 / 32-bit / macOS matrix | 40f907ee | **Partial** — `platform-matrix.yml` (Win x64/x86 MSVC, macOS arm64/x64, Win7 override) + `docs/PLATFORMS.md`; builds not executed, signing still blocking |
 
-Verification: `cargo check` clean, `cargo test --lib` 161/161, `cargo clippy` clean
+Multi-user/invite UI is hidden behind `MULTI_USER_UI = false` in `portal.js` (Rust APIs stay dormant) per the product decision.
+
+Verification: `cargo check` clean, `cargo test --lib` 163/163, `cargo clippy` clean
 for new code, frontend `vite build` passes, Windows x86_64 GNU binary builds.
 Windows 10 QA (cloud desktop app 1031, build 10.0.19044.1288): app starts, config
 loads, proxy connects through Haio, `curl` via the HTTP proxy returns **204**, and a

@@ -65,6 +65,11 @@ pub struct State {
     pub enabled_presets: Vec<String>,
     #[serde(default)]
     pub block_quic: bool,
+    /// Gaming/UDP mode: longer SOCKS5 UDP association lifetime and a larger
+    /// association pool. Games keep a UDP flow idle between rounds, and the
+    /// default 5-minute close looks like a random disconnect.
+    #[serde(default)]
+    pub gaming_mode: bool,
     #[serde(default)]
     pub proxy_consent: bool,
     #[serde(default = "default_autostart")]
@@ -113,6 +118,7 @@ impl Default for State {
             last_fetch_error: None,
             enabled_presets: Vec::new(),
             block_quic: false,
+            gaming_mode: false,
             proxy_consent: false,
             autostart: false,
             minimize_to_tray: true,

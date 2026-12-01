@@ -5,6 +5,11 @@ const presetsList = document.getElementById('presetsList');
 const autostartToggle = document.getElementById('autostartToggle');
 const closeToTrayToggle = document.getElementById('closeToTrayToggle');
 const quicBlockToggle = document.getElementById('quicBlockToggle');
+const gamingToggle = document.getElementById('gamingToggle');
+const launchPath = document.getElementById('launchPath');
+const launchBtn = document.getElementById('launchBtn');
+const launchStatus = document.getElementById('launchStatus');
+const launchPresets = document.getElementById('launchPresets');
 
 const t = () => translations[document.documentElement.lang] || translations.en;
 
@@ -101,6 +106,7 @@ window.settingsModule = {
     autostartToggle.checked = Boolean(state.autostart);
     closeToTrayToggle.checked = state.minimizeToTray !== false;
     quicBlockToggle.checked = Boolean(state.blockQuic);
+    if (gamingToggle) gamingToggle.checked = Boolean(state.gamingMode);
   },
 };
 
@@ -133,6 +139,66 @@ quicBlockToggle.addEventListener('change', () => {
   saveToggle(quicBlockToggle, 'set_quic_block', {
     enabled: quicBlockToggle.checked,
   });
+});
+
+gamingToggle?.addEventListener('change', () => {
+  saveToggle(gamingToggle, 'set_gaming_mode', {
+    enabled: gamingToggle.checked,
+  });
+});
+
+/* Per-app launch: no driver, just proxy environment variables. */
+const LAUNCH_PRESETS = navigator.userAgent.includes('Windows')
+  ? [
+      ['Cursor', '%LOCALAPPDATA%\\Programs\\Cursor\\Cursor.exe'],
+      ['VS Code', '%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe'],
+      ['Docker', 'C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe'],
+      ['Terminal', 'C:\\Windows\\System32\\cmd.exe'],
+    ]
+  : navigator.userAgent.includes('Mac')
+    ? [
+        ['Cursor', '/Applications/Cursor.app/Contents/MacOS/Cursor'],
+        ['VS Code', '/Applications/Visual Studio Code.app/Contents/MacOS/Electron'],
+        ['Terminal', '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal'],
+      ]
+    : [
+        ['Cursor', '/usr/bin/cursor'],
+        ['VS Code', '/usr/bin/code'],
+        ['Terminal', '/usr/bin/x-terminal-emulator'],
+      ];
+
+function renderLaunchPresets() {
+  if (!launchPresets) return;
+  launchPresets.textContent = '';
+  for (const [label, path] of LAUNCH_PRESETS) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'chip';
+    chip.textContent = label;
+    chip.addEventListener('click', () => {
+      if (launchPath) launchPath.value = path;
+    });
+    launchPresets.appendChild(chip);
+  }
+}
+
+renderLaunchPresets();
+
+launchBtn?.addEventListener('click', async () => {
+  const path = launchPath?.value.trim();
+  if (!path) {
+    if (launchStatus) launchStatus.textContent = t().launchNoPath;
+    return;
+  }
+  launchBtn.disabled = true;
+  try {
+    await invoke('launch_app', { path });
+    if (launchStatus) launchStatus.textContent = t().launchOk;
+  } catch (error) {
+    if (launchStatus) launchStatus.textContent = `${t().launchFailed}: ${error}`;
+  } finally {
+    launchBtn.disabled = false;
+  }
 });
 
 // Refresh the preset rows when the UI language changes.

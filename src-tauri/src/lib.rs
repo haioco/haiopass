@@ -174,6 +174,8 @@ pub fn run() {
             app::commands::set_minimize_to_tray,
             app::commands::set_proxy_consent,
             app::commands::set_quic_block,
+            app::commands::set_gaming_mode,
+            app::commands::launch_app,
             app::commands::set_proxy_port,
             app::commands::check_for_updates,
             app::commands::install_update,

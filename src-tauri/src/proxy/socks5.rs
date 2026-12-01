@@ -30,7 +30,27 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Idle sessions are closed: UDP has no close handshake, so a vanished client
 /// would otherwise keep a tunnel session open forever.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Gaming mode keeps an idle UDP flow alive across a full match/round and
+/// allows more concurrent associations (console + launcher + game).
+const GAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 const MAX_ASSOCIATIONS: usize = 128;
+const GAMING_MAX_ASSOCIATIONS: usize = 512;
+
+static GAMING_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Called when the setting changes and when the proxy starts.
+pub fn set_gaming_mode(enabled: bool) {
+    GAMING_MODE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn gaming() -> bool {
+    GAMING_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn udp_idle_timeout() -> Duration {
+    if gaming() { GAMING_IDLE_TIMEOUT } else { IDLE_TIMEOUT }
+}
 const BUFFER_SIZE: usize = 32 * 1024;
 
 const CMD_CONNECT: u8 = 0x01;
@@ -75,7 +95,8 @@ impl Socks5Server {
 
         let handle = tokio::spawn(async move {
             tracing::info!("SOCKS5 (TCP+UDP) listening on {}", addr);
-            let permits = Arc::new(Semaphore::new(MAX_ASSOCIATIONS));
+            let max_assoc = if gaming() { GAMING_MAX_ASSOCIATIONS } else { MAX_ASSOCIATIONS };
+            let permits = Arc::new(Semaphore::new(max_assoc));
             loop {
                 tokio::select! {
                     _ = notify.notified() => break,
@@ -306,13 +327,14 @@ async fn run_udp_association(mut control: TcpStream, config: &SharedGateConfig) 
     let mut reply = Vec::with_capacity(4 + 16 + 2 + MAX_DATAGRAM);
     let mut chunk = vec![0u8; BUFFER_SIZE];
 
-    let idle = tokio::time::sleep(IDLE_TIMEOUT);
+    let idle_for = udp_idle_timeout();
+    let idle = tokio::time::sleep(idle_for);
     tokio::pin!(idle);
 
     loop {
         tokio::select! {
             _ = &mut idle => {
-                tracing::debug!("SOCKS5 UDP association idle for {:?}, closing", IDLE_TIMEOUT);
+                tracing::debug!("SOCKS5 UDP association idle for {:?}, closing", idle_for);
                 break;
             }
             result = udp.recv_from(&mut datagram) => {
@@ -370,7 +392,7 @@ async fn run_udp_association(mut control: TcpStream, config: &SharedGateConfig) 
                 }
             }
         }
-        idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
+        idle.as_mut().reset(tokio::time::Instant::now() + idle_for);
     }
 
     Ok(())

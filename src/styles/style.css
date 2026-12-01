@@ -1725,7 +1725,25 @@ label.setting-row { cursor: pointer; }
 .hg-home-body strong { font-size: 13px; }
 .hg-home-usage { font-size: 11px; color: var(--text-2); }
 .hg-home-expiry { font-size: 10.5px; color: var(--muted); }
-.hg-home-actions { display: flex; justify-content: flex-end; }
+.hg-home-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.hg-quota-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+  overflow: hidden;
+  margin: 2px 0 1px;
+}
+.hg-quota-track > span {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #22c55e, #16a34a);
+  transition: width 240ms ease;
+}
+.hg-quota-track.warn > span { background: linear-gradient(90deg, #f59e0b, #d97706); }
+.hg-quota-track.bad > span { background: linear-gradient(90deg, #ef4444, #dc2626); }
+.hg-quota-meta { font-size: 10.5px; color: var(--muted); }
 
 /* --- Shared HaioGate pieces ------------------------------- */
 
@@ -2350,3 +2368,18 @@ label.setting-row { cursor: pointer; }
   .account-chip { max-width: 64px; padding-inline: 7px; }
   .app-name { font-size: 13.5px; }
 }
+
+.launch-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.launch-chips .chip {
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(148, 163, 184, 0.08);
+  color: var(--text-2);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.launch-chips .chip:hover { background: rgba(148, 163, 184, 0.16); }
+
+.qr-wrap { display: flex; justify-content: center; padding: 10px 0; }
+.qr-wrap canvas { background: #fff; border-radius: 10px; padding: 8px; width: 220px; height: 220px; }

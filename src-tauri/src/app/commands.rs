@@ -115,6 +115,8 @@ pub async fn enable_proxy(
     // PAC/system proxy settings cannot carry UDP; applications that speak
     // SOCKS5 use this endpoint for both TCP and UDP.
     {
+        let gaming_mode = { state.config.read().await.get().gaming_mode };
+        proxy::socks5::set_gaming_mode(gaming_mode);
         let mut socks5 = state.socks5.write().await;
         if socks5.is_none() {
             let shared_config = state.tunnel.read().await.shared_config();
@@ -306,6 +308,7 @@ pub async fn get_status(
         "lastFetchError": s.last_fetch_error,
         "enabledPresets": s.enabled_presets,
         "blockQuic": s.block_quic,
+        "gamingMode": s.gaming_mode,
         "proxyConsent": s.proxy_consent,
         "autostart": s.autostart,
         "domainSourceUrl": crate::domains::fallback::DOMAINS_URLS[0],
@@ -808,6 +811,124 @@ pub async fn set_quic_block(
     Ok(serde_json::json!({ "success": true }))
 }
 
+/// Gaming mode keeps UDP associations alive longer and raises the pool size.
+/// It is applied live, so a running SOCKS5 listener picks it up immediately.
+#[tauri::command]
+pub async fn set_gaming_mode(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    {
+        let mut config = state.config.write().await;
+        config.get_mut().gaming_mode = enabled;
+        config.save().map_err(|e| e.to_string())?;
+    }
+    proxy::socks5::set_gaming_mode(enabled);
+    Ok(serde_json::json!({ "success": true, "gamingMode": enabled }))
+}
+
+/// Expand `%VAR%` (Windows) and `$VAR` (Unix) so the UI can ship portable
+/// preset paths such as `%LOCALAPPDATA%\Programs\Cursor\Cursor.exe`.
+fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' || chars[i] == '$' {
+            let dollar = chars[i] == '$';
+            let braced = dollar && chars.get(i + 1) == Some(&'{');
+            let start = if braced { i + 2 } else { i + 1 };
+            let end = if braced {
+                chars
+                    .iter()
+                    .skip(start)
+                    .position(|&x| x == '}')
+                    .map(|p| start + p)
+            } else if dollar {
+                chars
+                    .iter()
+                    .skip(start)
+                    .position(|&x| !(x.is_ascii_alphanumeric() || x == '_'))
+                    .map(|p| start + p)
+                    .or(Some(chars.len()))
+            } else {
+                chars
+                    .iter()
+                    .skip(start)
+                    .position(|&x| x == '%')
+                    .map(|p| start + p)
+            };
+            if let Some(end) = end {
+                let name: String = chars[start..end].iter().collect();
+                if let Ok(value) = std::env::var(&name) {
+                    out.push_str(&value);
+                    i = if dollar && !braced { end } else { end + 1 };
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+/// Start an application with the local proxy pre-configured. This is the
+/// no-driver answer to per-app routing: the child process inherits proxy
+/// environment variables, so its own HTTP clients use the tunnel while the
+/// rest of the system is untouched.
+#[tauri::command]
+pub async fn launch_app(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+    path: String,
+    args: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
+    let (enabled, http_port, socks_port) = {
+        let config = state.config.read().await;
+        let s = config.get();
+        (s.enabled, s.http_proxy_port, s.proxy_port)
+    };
+    if !enabled {
+        return Err("اول اتصال را روشن کنید".into());
+    }
+
+    let expanded = expand_env_vars(path.trim());
+    let program = std::path::PathBuf::from(&expanded);
+    if !program.is_absolute() || !program.is_file() {
+        return Err("مسیر برنامه معتبر نیست".into());
+    }
+
+    let http_proxy = format!("http://127.0.0.1:{}", http_port);
+    let socks_proxy = format!("socks5h://127.0.0.1:{}", socks_port);
+
+    let mut command = std::process::Command::new(&program);
+    if let Some(extra) = args {
+        command.args(extra);
+    }
+    command
+        .env("HTTP_PROXY", &http_proxy)
+        .env("HTTPS_PROXY", &http_proxy)
+        .env("ALL_PROXY", &socks_proxy)
+        .env("NO_PROXY", "localhost,127.0.0.1,::1");
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS: the app keeps running if HaioBypass closes.
+        command.creation_flags(0x0000_0008);
+    }
+
+    let child = command
+        .spawn()
+        .map_err(|e| format!("اجرای برنامه ممکن نشد: {e}"))?;
+
+    Ok(serde_json::json!({
+        "success": true,
+        "pid": child.id(),
+        "httpProxy": http_proxy,
+        "socksProxy": socks_proxy,
+    }))
+}
+
 #[tauri::command]
 pub async fn refresh_domains(
     app_handle: tauri::AppHandle,
@@ -1113,5 +1234,22 @@ pub async fn refresh_domains_inner(
             }
             let _ = config.save();
         }
+    }
+}
+
+#[cfg(test)]
+mod expand_tests {
+    #[test]
+    fn leaves_plain_paths_alone() {
+        assert_eq!(super::expand_env_vars("/tmp/app"), "/tmp/app");
+    }
+
+    #[test]
+    fn expands_path_variable() {
+        let out = super::expand_env_vars("%PATH%");
+        assert_ne!(out, "%PATH%");
+        assert!(out.len() > 5);
+        let out2 = super::expand_env_vars("$PATH");
+        assert_ne!(out2, "$PATH");
     }
 }

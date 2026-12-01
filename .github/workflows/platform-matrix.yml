@@ -1,0 +1,96 @@
+name: Platform matrix
+
+# Build-only matrix for the platforms we do not ship from this host.
+# These artifacts are UNSIGNED and are not published; they exist to prove the
+# code and the toolchain compile, and to give QA something to install.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  windows:
+    name: Windows (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: x86
+            target: i686-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: npm ci
+      - run: npm run build
+      - name: Build installer
+        run: npx tauri build --target ${{ matrix.target }} --bundles nsis
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ""
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haiopass-windows-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/bundle/nsis/*.exe
+          if-no-files-found: warn
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: npm ci
+      - run: npm run build
+      - name: Build app bundle
+        run: npx tauri build --target ${{ matrix.target }} --bundles app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haiopass-macos-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/bundle/macos/*.app
+          if-no-files-found: warn
+
+  windows7:
+    name: Windows 7 config (build only)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - run: npm ci
+      - run: npm run build
+      - name: Build with Win7 overrides
+        run: npx tauri build --target x86_64-pc-windows-msvc --config src-tauri/tauri.win7.conf.json --bundles nsis
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haiopass-windows7
+          path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          if-no-files-found: warn
