@@ -32,13 +32,16 @@ This release is the result of reviewing 188 support tickets from the last 30 day
 - Fixed a leak where re-enabling the proxy left the old refresher and health
   monitor running.
 
-### Google presets (Gemini / Flow / AI Studio)
+### Google presets (Gemini / AI Studio)
 - The «گوگل» preset no longer sends `accounts.google.com`, `apis.google.com`
   and `play.google.com` outside the tunnel.
 - New «هوش مصنوعی گوگل» preset covers Gemini, AI Studio, Flow, NotebookLM and
   the Generative Language API.
 - One-click repair card removes the old broken entries from existing configs,
   plus a one-time migration on first launch.
+- Note: Flow keeps Google's own restrictions (personal Gmail account and
+  supported country). Tunnelling only fixes the Iranian-IP sign-in path, not
+  those account/region rules.
 
 ### Quota and subscription
 - The home card shows a usage bar (used / total GB, percent) and days left.
