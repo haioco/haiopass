@@ -1,0 +1,83 @@
+# Changelog
+
+All notable changes to HaioBypass / HaioGate desktop are recorded here.
+The public release line continues from 2.0.6 as **3.0.0**.
+
+## 3.0.0 — 2026-12-02
+
+This release is the result of reviewing 188 support tickets from the last 30 days
+(~70% of them HaioGate/desktop). The five largest failure clusters are fixed.
+
+### Connection that tells the truth
+- Added an end-to-end authentication probe: the app now opens a real request
+  through the tunnel instead of only checking that a local port is listening.
+- New states: **connected / verifying / key rejected / server unreachable /
+  proxy down / no config**, each with a Persian explanation in the UI.
+- Health probes no longer inflate the user's traffic counters.
+- A stale "connected" badge is cleared when the config or port changes.
+
+### Startup and ports (the `11032` ticket class)
+- Single-instance guard: opening the app twice focuses the existing window
+  instead of starting a second proxy.
+- Automatic port fallback when the preferred port is taken (scans up to 200
+  ports), persisted to the config and announced in the UI.
+- Windows `winnat` excluded-range detection plus a «تعمیر شبکه» repair button.
+- Fixed a leak where re-enabling the proxy left the old refresher and health
+  monitor running.
+
+### Google presets (Gemini / Flow / AI Studio)
+- The «گوگل» preset no longer sends `accounts.google.com`, `apis.google.com`
+  and `play.google.com` outside the tunnel.
+- New «هوش مصنوعی گوگل» preset covers Gemini, AI Studio, Flow, NotebookLM and
+  the Generative Language API.
+- One-click repair card removes the old broken entries from existing configs,
+  plus a one-time migration on first launch.
+
+### Quota and subscription
+- The home card shows a usage bar (used / total GB, percent) and days left.
+- Red state at 100%, warning at 85%, with a **تمدید** button that opens the
+  renewal packages.
+- Only shown for the account/link that is actually configured.
+
+### Run any app through the tunnel
+- New «اجرای برنامه از تونل» section: launch Cursor, VS Code, Docker Desktop,
+  a terminal, or any custom executable with the proxy environment set.
+- This is proxy-based, not a TUN driver; apps that ignore proxy variables are
+  still not covered.
+
+### Gaming / UDP
+- «حالت گیمینگ» toggle: up to 512 UDP associations and a 15-minute idle
+  timeout (instead of 128 / 5 minutes).
+
+### iPhone setup without a second user
+- QR code of the **existing single access link**, with import steps for
+  Streisand, Shadowrocket and Happ.
+- Falls back to the link currently configured in the app, so manually pasted
+  links and guest configs also produce a QR.
+
+### Diagnostics and updates
+- One-click diagnostics bundle (ports, probe state, domain list, counters) —
+  passwords are never included.
+- Updater now prefers `my.haio.ir/downloads/haiopass/latest.json` and falls back
+  to GitHub.
+- Added `publish-mirror.sh`, `smoke-downloads.sh` and a CI job that fails a
+  release when a download link returns 404.
+
+### Under the hood
+- Removed the `trojan` naming from product code (`gate` module, `GateConfig`,
+  `TunnelManager`, `access_url`). Only the wire scheme and config aliases remain
+  for backward compatibility.
+- Multi-user / member-management UI is disabled (`MULTI_USER_UI = false`); the
+  service is single-link until the product decision changes.
+- 163 Rust unit tests passing; clippy clean for new code.
+
+### Known limitations
+- Windows installers are **not code-signed yet** (SignPath pending), so
+  SmartScreen may warn on first run.
+- A real TUN driver is not part of this release.
+- Windows 7 uses a separate legacy build; the modern 3.0 build targets
+  Windows 10/11 x64.
+- The download mirror is prepared but not deployed yet.
+
+## 2.0.6 — 2026-11-04
+Previous public release (SOCKS5 + UDP support line).

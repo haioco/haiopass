@@ -1,12 +1,12 @@
 # Platform support matrix
 
-Updated: 2026-12-01 · app 5.0.0
+Updated: 2026-12-02 · app 3.0.0
 
 | Platform | Status | Artifact | Verification |
 |---|---|---|---|
 | Windows 10/11 x64 | **Supported** | `HaioBypass_x.y.z_x64-setup.exe` (NSIS) | Installed and exercised on Windows 10 Enterprise LTSC 19044.1288: tunnel 204, single instance, WebView2 present |
-| Windows 7 x64 | Best effort | NSIS built with `src-tauri/tauri.win7.conf.json` | CI build only; `kernel32!GetSystemTimePreciseAsFileTime` crash reported on the old line — do not advertise as supported |
-| Windows x86 (32-bit) | Build only | CI `i686-pc-windows-msvc` | Not shipped, not tested. Decide before selling: either publish or state "64-bit only" in the panel |
+| Windows 7 x64 | **Legacy build only** | Separate `win7` artifact built with Rust 1.77 + WebView2 109 | Modern 3.0 builds require Windows 10; Win7 users must use the frozen legacy artifact |
+| Windows x86 (32-bit) | Build only | CI `i686-pc-windows-msvc` | Not shipped yet; needs a 32-bit Windows VM to verify before publishing |
 | macOS 11+ Apple Silicon | Supported (unsigned builds only) | `.app` / `.dmg` from CI | Compiles; no notarization yet, so Gatekeeper warns |
 | macOS 11+ Intel | Supported (unsigned builds only) | `.app` from CI | Compiles in CI |
 | Linux x86_64 | Supported | `.deb` | Built and run on Debian/Ubuntu: 204 through HTTP and SOCKS5 |
