@@ -2640,7 +2640,20 @@ function updateHomeQuota(account) {
 
 async function openIosQr() {
   const account = state.accounts.find((item) => item.id === state.homeAccountId);
-  const link = account?.accessUrl || state.homeAccessUrl;
+  let link = account?.accessUrl || state.homeAccessUrl;
+  // Logged-in users can still be running a manually pasted link (or a guest
+  // config), in which case there is no account id to look up. Fall back to the
+  // link that is actually configured in the app.
+  if (!link) {
+    try {
+      const cfg = await invoke('get_state');
+      if (typeof cfg?.accessUrl === 'string' && cfg.accessUrl.trim()) {
+        link = cfg.accessUrl.trim();
+      }
+    } catch (_) {
+      // Fall through to the empty-state notice.
+    }
+  }
   if (!link) {
     window.showAppNotice ? window.showAppNotice(t('iosQrEmpty')) : null;
     return;
