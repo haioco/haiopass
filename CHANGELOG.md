@@ -3,6 +3,13 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
+## 3.0.1 — 2026-12-02
+
+- Windows 7/8 builds never receive the modern auto-update (Rust and WebView2
+  dropped those systems). Prevents 2.x Win7 installs from being upgraded into
+  a build that cannot start.
+- No other behaviour changes.
+
 ## 3.0.0 — 2026-12-02
 
 This release is the result of reviewing 188 support tickets from the last 30 days
