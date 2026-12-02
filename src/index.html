@@ -566,6 +566,23 @@
           </div>
 
           <div class="settings-group">
+            <span class="group-label" data-i18n="launchSection">Launch an app through the tunnel</span>
+            <div class="card">
+              <p class="setup-desc" data-i18n="launchHint">Run an app that ignores the system proxy with this connection's proxy variables.</p>
+              <div class="launch-chips" id="launchPresets"></div>
+              <input
+                type="text"
+                id="launchPath"
+                class="text-input"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="C:\Program Files\App\app.exe" />
+              <button class="btn primary sm" id="launchBtn" type="button" data-i18n="launchRun">Launch</button>
+              <small class="setup-desc" id="launchStatus"></small>
+            </div>
+          </div>
+
+          <div class="settings-group">
             <span class="group-label" data-i18n="hgDeviceSection">Device</span>
             <div class="card">
               <p class="setup-desc" id="deviceCardText" data-i18n="hgDeviceNone">No device identity is enrolled on this machine.</p>
