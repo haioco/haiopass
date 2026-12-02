@@ -3,7 +3,7 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
-## Unreleased — headless Linux server build
+## 3.1.0 — 2026-12-02
 
 - New `haiobypass-headless` binary: a GUI-free HTTP/SOCKS5 selective proxy for
   Linux servers. Reuses the desktop gate client, allowlist and failover logic
