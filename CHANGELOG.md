@@ -3,6 +3,21 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
+## Unreleased — headless Linux server build
+
+- New `haiobypass-headless` binary: a GUI-free HTTP/SOCKS5 selective proxy for
+  Linux servers. Reuses the desktop gate client, allowlist and failover logic
+  with no Tauri/WebKit/GTK/keyring dependency (~9 MB).
+- Commands: `run`, `start`, `stop`, `status`, `set-key`, `show-config`; CLI flags
+  and `HAIO_*` env vars for ports, bind address, bypass list and config dir.
+- Device-locked keys can be provisioned on a server with `--device-cert` /
+  `--device-key` PEM files; desktop keys stay in the OS keyring.
+- Proxy bind is configurable (loopback by default). LAN use requires an
+  explicit `--bind 0.0.0.0`; the proxy has no built-in auth, so keep it private.
+- Added `docs/HEADLESS.md`, `deploy/haiobypass-headless.service` and
+  `deploy/env.example`. Release workflow now attaches the headless tarball.
+- 62 headless tests pass; 163 desktop tests still pass; GUI Windows cross-check clean.
+
 ## 3.0.1 — 2026-12-02
 
 - Windows 7/8 builds never receive the modern auto-update (Rust and WebView2

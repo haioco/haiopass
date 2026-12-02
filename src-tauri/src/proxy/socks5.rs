@@ -59,9 +59,20 @@ const CMD_UDP_ASSOCIATE: u8 = 0x03;
 pub struct Socks5Server {
     handle: Option<tokio::task::JoinHandle<()>>,
     port: u16,
+    /// Listener address. Loopback for the GUI; the headless server may set a
+    /// LAN interface IP or `0.0.0.0`. Also used as the UDP relay bind address.
+    bind: String,
     gate_config: SharedGateConfig,
     running: Arc<RwLock<bool>>,
     notify: Arc<Notify>,
+}
+
+/// UDP relay bind address, shared with the per-connection association task.
+/// Set from `Socks5Server::set_bind`; loopback when never set (desktop app).
+static UDP_BIND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn udp_bind() -> &'static str {
+    UDP_BIND.get().map(|s| s.as_str()).unwrap_or("127.0.0.1")
 }
 
 impl Socks5Server {
@@ -69,10 +80,18 @@ impl Socks5Server {
         Self {
             handle: None,
             port,
+            bind: "127.0.0.1".to_string(),
             gate_config,
             running: Arc::new(RwLock::new(false)),
             notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Override the bind address before `start()`. Also sets the UDP relay
+    /// bind so SOCKS5 UDP works for clients on the same network.
+    pub fn set_bind(&mut self, bind: impl Into<String>) {
+        self.bind = bind.into();
+        let _ = UDP_BIND.set(self.bind.clone());
     }
 
     pub fn port(&self) -> u16 {
@@ -83,7 +102,7 @@ impl Socks5Server {
         if *self.running.read().await {
             return Ok(());
         }
-        let addr = format!("127.0.0.1:{}", self.port);
+        let addr = format!("{}:{}", self.bind, self.port);
         let listener = TcpListener::bind(&addr)
             .await
             .map_err(|e| HaioError::Proxy(format!("Failed to bind SOCKS5 {}: {}", addr, e)))?;
@@ -313,8 +332,18 @@ async fn run_udp_association(mut control: TcpStream, config: &SharedGateConfig) 
     let gate_config = current_config(config).await?;
     let tunnel = client::dial_udp(&gate_config).await?;
 
-    let udp = UdpSocket::bind("127.0.0.1:0").await?;
-    let local = udp.local_addr()?;
+    // Bind the relay on the same interface the TCP control connection uses.
+    // The desktop app keeps loopback; a headless server bound to a LAN IP (or
+    // 0.0.0.0) can now serve UDP clients on that network too. Reply with the
+    // control connection's local IP so the client sends datagrams to the
+    // address that actually reached us, not to its own loopback.
+    let udp = UdpSocket::bind(format!("{}:0", udp_bind())).await?;
+    let relay_port = udp.local_addr()?.port();
+    let local_ip = control.local_addr().ok().map(|a| a.ip());
+    let reply_ip = local_ip.unwrap_or_else(|| {
+        udp_bind().parse::<std::net::IpAddr>().unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+    });
+    let local = SocketAddr::new(reply_ip, relay_port);
     send_reply(&mut control, 0x00, local).await?;
     tracing::debug!("SOCKS5 UDP relay at {}", local);
 

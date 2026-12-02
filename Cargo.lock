@@ -1614,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "haio-bypass"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
@@ -1640,6 +1640,29 @@ dependencies = [
  "urlencoding",
  "uuid",
  "winreg 0.52.0",
+]
+
+[[package]]
+name = "haiobypass-headless"
+version = "3.0.1"
+dependencies = [
+ "chrono",
+ "dirs 5.0.1",
+ "libc",
+ "rcgen",
+ "regex",
+ "reqwest 0.12.28",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "urlencoding",
 ]
 
 [[package]]

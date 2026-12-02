@@ -52,6 +52,7 @@ second user or team seat.
 | Windows 7 x64 | Separate `HaioBypassWin7` build; not runtime-verified. Auto-update is disabled on Win7/8 so a 2.x install is never upgraded into an incompatible build |
 | macOS 11+ (Apple Silicon / Intel) | DMG, unsigned |
 | Linux x86_64 | `.deb`, `.AppImage`, `.rpm` |
+| Linux servers (headless) | `haiobypass-headless` — standalone binary, no GUI/GTK/WebKit; see [docs/HEADLESS.md](./docs/HEADLESS.md) |
 
 All Windows/macOS builds are currently **unsigned** — SmartScreen/Gatekeeper may warn. Signing is
 tracked in [SIGNPATH.md](./SIGNPATH.md); see [docs/PLATFORMS.md](./docs/PLATFORMS.md) for details.
@@ -82,6 +83,23 @@ HaioBypass local proxy (127.0.0.1:11032)
 3. Turn the tunnel on. The home card shows the real state and your remaining traffic.
 4. If an app ignores the system proxy, use **Settings → Run app through tunnel**.
 
+## Headless Linux servers
+
+For servers, use `haiobypass-headless` — the same selective proxy without a GUI,
+system tray or WebKit. It exposes an HTTP proxy (`:11032`) and SOCKS5 (`:11031`)
+that you point your tools at, and it is shipped as a single ~9 MB binary.
+
+```bash
+cargo build --release -p haiobypass-headless
+haiobypass-headless set-key          # paste your single access link
+haiobypass-headless start            # background daemon (loopback)
+haiobypass-headless status
+curl -x http://127.0.0.1:11032 https://gemini.google.com
+```
+
+A systemd unit and example env file are in `deploy/`. Full CLI, LAN/security
+and device-locked-key notes: [docs/HEADLESS.md](./docs/HEADLESS.md).
+
 ## Development
 
 Requirements: Rust 1.77+, Node.js 20+, Tauri 2 prerequisites for your OS.
@@ -97,6 +115,8 @@ Useful checks:
 ```bash
 npm run build                 # frontend only
 cargo test --lib              # Rust unit tests (in src-tauri)
+cargo test -p haiobypass-headless   # headless tests
+cargo build --release -p haiobypass-headless
 cargo clippy --all-targets
 bash scripts/smoke-downloads.sh   # release manifest/link check
 ```

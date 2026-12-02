@@ -151,6 +151,11 @@ impl Store {
     }
 
     pub fn config_dir() -> PathBuf {
+        // Headless/systemd deployments keep state outside a user's home. The
+        // desktop app never sets this env var, so its behaviour is unchanged.
+        if let Ok(dir) = std::env::var("HAIO_CONFIG_DIR") {
+            return PathBuf::from(dir);
+        }
         let base = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         base.join(CONFIG_DIR)
     }

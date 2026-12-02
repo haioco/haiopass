@@ -1,0 +1,23 @@
+[Unit]
+Description=HaioBypass Headless selective proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=haiobypass
+Group=haiobypass
+EnvironmentFile=-/etc/haiobypass/env
+ExecStart=/usr/local/bin/haiobypass-headless run
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/haiobypass
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -18,6 +18,9 @@ const STREAM_BUFFER_SIZE: usize = 32 * 1024;
 pub struct ProxyServer {
     handle: Option<tokio::task::JoinHandle<()>>,
     port: u16,
+    /// Listener address. The GUI always uses loopback; the headless server can
+    /// opt into `0.0.0.0` (or a specific interface IP) via `set_bind`.
+    bind: String,
     router: Arc<DomainRouter>,
     gate_config: SharedGateConfig,
     running: Arc<RwLock<bool>>,
@@ -30,12 +33,19 @@ impl ProxyServer {
         Self {
             handle: None,
             port,
+            bind: "127.0.0.1".to_string(),
             router: Arc::new(router),
             gate_config,
             running: Arc::new(RwLock::new(false)),
             notify: Arc::new(Notify::new()),
             pac_cache: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Override the bind address before `start()`. Loopback by default, so the
+    /// desktop app is unchanged; headless servers can expose the proxy to a LAN.
+    pub fn set_bind(&mut self, bind: impl Into<String>) {
+        self.bind = bind.into();
     }
 
     pub async fn set_domains(&self, domains: Vec<String>) {
@@ -57,7 +67,7 @@ impl ProxyServer {
             return Ok(());
         }
 
-        let addr = format!("127.0.0.1:{}", self.port);
+        let addr = format!("{}:{}", self.bind, self.port);
         let listener = TcpListener::bind(&addr).await.map_err(|e| {
             crate::error::HaioError::Proxy(format!("Failed to bind {}: {}", addr, e))
         })?;
