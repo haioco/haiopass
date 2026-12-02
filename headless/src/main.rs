@@ -336,12 +336,59 @@ fn load_store(opts: &Options) -> Result<config::Store> {
     }))
 }
 
+/// Read an access key from stdin with terminal echo disabled, so the password
+/// never lands in shell history or on screen. Falls back to a plain read when
+/// stdin is not a TTY (piped input from a provisioning script).
+fn prompt_access_url() -> Result<String> {
+    use std::io::BufRead;
+    eprint!("Access key (haio://password@server:port?sni=...): ");
+    let _ = std::io::stderr().flush();
+
+    #[cfg(unix)]
+    let mut termios = {
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::isatty(libc::STDIN_FILENO) == 1
+                && libc::tcgetattr(libc::STDIN_FILENO, &mut t) == 0
+            {
+                let mut no_echo = t;
+                no_echo.c_lflag &= !libc::ECHO;
+                let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &no_echo);
+                Some(t)
+            } else {
+                None
+            }
+        }
+    };
+
+    let mut line = String::new();
+    let read = std::io::stdin().lock().read_line(&mut line);
+
+    #[cfg(unix)]
+    if let Some(t) = termios.take() {
+        unsafe {
+            let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
+        }
+    }
+
+    read.map_err(|e| CliError(format!("read access key: {}", e)))?;
+    eprintln!();
+    let url = line.trim().to_string();
+    if url.is_empty() {
+        return Err("No access key entered".into());
+    }
+    Ok(url)
+}
+
 async fn cmd_set_key(opts: &Options, positional: &[String]) -> Result<()> {
-    let url = opts
+    let url = match opts
         .access_url
         .clone()
         .or_else(|| positional.first().cloned())
-        .ok_or("--access-url or a positional URL is required")?;
+    {
+        Some(url) => url,
+        None => prompt_access_url()?,
+    };
     let gate = config::access_url::parse_access_url(&url)
         .ok_or("Invalid access key — expected haio://password@server:port?sni=...")?;
     let mut store = load_store(opts)?;
@@ -427,6 +474,15 @@ async fn cmd_start(opts: &Options) -> Result<()> {
     if opts.no_fetch {
         cmd.env("HAIO_NO_FETCH", "1");
     }
+    // CLI device PEM flags must survive the detach too (env values are
+    // inherited automatically, but explicit CLI arguments were being lost).
+    if let Some(cert) = &opts.device_cert {
+        cmd.env("HAIO_DEVICE_CERT", cert);
+    }
+    if let Some(key) = &opts.device_key {
+        cmd.env("HAIO_DEVICE_KEY", key);
+    }
+    cmd.env("HAIO_DEVICE_ID", &opts.device_id);
     // Put the daemon in its own process group so a terminal hangup does not
     // take it down with the shell that started it.
     #[cfg(unix)]
