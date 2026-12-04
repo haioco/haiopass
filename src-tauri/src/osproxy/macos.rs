@@ -24,26 +24,43 @@ fn run(args: &[&str]) -> Result<String> {
     Ok(stdout)
 }
 
-/// Shell-quote a single argument for embedding in an osascript
-/// `do shell script` command string.
+/// Shell-quote a single argument for a `/bin/sh` command line.
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Quote a string as an AppleScript string literal. AppleScript only accepts
+/// double-quoted strings — passing a single-quoted shell string to
+/// `do shell script` makes osascript fail with
+/// `syntax error: ... but found unknown token. (-2741)`.
+fn applescript_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Run a shell snippet with administrator privileges, prompting the user
 /// once via the standard macOS password dialog. Returns Err if the user
 /// cancels or the command fails.
 fn run_elevated(snippet: &str) -> Result<String> {
-    let script = format!("do shell script {} with administrator privileges", sh_quote(snippet));
+    let script = format!(
+        "do shell script {} with administrator privileges",
+        applescript_quote(snippet)
+    );
     let out = Command::new("osascript")
         .args(["-e", &script])
         .output()
         .map_err(|e| HaioError::OsProxy(format!("failed to run osascript: {}", e)))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = stderr.trim();
+        // osascript reports a cancelled password dialog as error -128.
+        if stderr.contains("-128") || stderr.contains("User canceled") {
+            return Err(HaioError::OsProxy(
+                "admin authorization was cancelled — the system proxy cannot be enabled without it".into(),
+            ));
+        }
         return Err(HaioError::OsProxy(format!(
-            "elevated networksetup failed (user cancelled or denied?): {}",
-            stderr.trim()
+            "elevated networksetup failed: {}",
+            stderr
         )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -159,4 +176,29 @@ pub fn clear_proxy() -> crate::error::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elevated_script_uses_double_quoted_applescript_string() {
+        let snippet = "networksetup -setautoproxyurl 'Wi-Fi' 'http://127.0.0.1:11032/pac.js'";
+        let script = format!(
+            "do shell script {} with administrator privileges",
+            applescript_quote(snippet)
+        );
+        assert_eq!(
+            script,
+            "do shell script \"networksetup -setautoproxyurl 'Wi-Fi' 'http://127.0.0.1:11032/pac.js'\" with administrator privileges"
+        );
+        // Single-quoted AppleScript strings are a syntax error (-2741).
+        assert!(!script.contains("do shell script '"));
+    }
+
+    #[test]
+    fn applescript_quote_escapes_backslash_and_quote() {
+        assert_eq!(applescript_quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
+    }
 }
