@@ -20,6 +20,12 @@ jobs:
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             variant: win10
+          # 32-bit Windows 10/11. This row is why v3.1.0 had no x86 asset:
+          # the matrix only ever built x64 (platform-matrix.yml builds i686
+          # as an unpublished QA artifact).
+          - platform: windows-latest
+            target: i686-pc-windows-msvc
+            variant: win10-x86
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             variant: win7
@@ -187,10 +193,16 @@ jobs:
           echo "assets:"; echo "$ASSETS"
 
           WIN10=$(echo "$ASSETS" | grep -E '^HaioBypass_[0-9][^_]*_x64-setup\.exe$' || true)
+          WIN10X86=$(echo "$ASSETS" | grep -E '^HaioBypass_[0-9][^_]*_x86-setup\.exe$' || true)
           WIN7=$(echo "$ASSETS" | grep -E '^HaioBypassWin7_[0-9][^_]*_x64-setup\.exe$' || true)
 
           if [ -z "$WIN10" ]; then
             echo "✗ win10 installer (HaioBypass_<ver>_x64-setup.exe) not found"
+            exit 1
+          fi
+          if [ -z "$WIN10X86" ]; then
+            echo "✗ win10 x86 installer (HaioBypass_<ver>_x86-setup.exe) not found —"
+            echo "  the win10-x86 matrix job produced no artifact"
             exit 1
           fi
           if [ -z "$WIN7" ]; then

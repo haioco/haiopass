@@ -5,8 +5,8 @@ Updated: 2026-12-02 · app 3.0.0
 | Platform | Status | Artifact | Verification |
 |---|---|---|---|
 | Windows 10/11 x64 | **Supported** | `HaioBypass_x.y.z_x64-setup.exe` (NSIS) | Installed and exercised on Windows 10 Enterprise LTSC 19044.1288: tunnel 204, single instance, WebView2 present |
-| Windows 7 x64 | **Legacy build only** | Separate `win7` artifact built with Rust 1.77 + WebView2 109 | Modern 3.0 builds require Windows 10; Win7 users must use the frozen legacy artifact |
-| Windows x86 (32-bit) | Build only | CI `i686-pc-windows-msvc` | Not shipped yet; needs a 32-bit Windows VM to verify before publishing |
+| Windows 7 x64 | **Not working — mislabeled** | `HaioBypassWin7_*_x64-setup.exe` is built with the same Rust stable toolchain as Win10 and imports `kernel32!GetSystemTimePreciseAsFileTime`, `bcryptprimitives.dll` and `api-ms-win-core-synch-l1-2-0.dll`, all Windows 8+; it aborts at load with `GetSystemTimePreciseAsFileTime could not be located in KERNEL32.dll` | A real Win7 build needs Rust ≤1.77 (dropped in 1.78) or a patched std; tracked in issue #30 |
+| Windows x86 (32-bit) | **Supported** (Windows 10/11 only) | `HaioBypass_x.y.z_x86-setup.exe` (NSIS) | Published by `release.yml` since the win10-x86 matrix row; no Win7 API compatibility (see below) |
 | macOS 11+ Apple Silicon | Supported (unsigned builds only) | `.app` / `.dmg` from CI | Compiles; no notarization yet, so Gatekeeper warns |
 | macOS 11+ Intel | Supported (unsigned builds only) | `.app` from CI | Compiles in CI |
 | Linux x86_64 | Supported | `.deb` | Built and run on Debian/Ubuntu: 204 through HTTP and SOCKS5 |

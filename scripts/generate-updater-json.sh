@@ -23,6 +23,7 @@ cd "$WORK"
 echo ">> downloading release assets for ${TAG}"
 declare -a WANTS=(
   "HaioBypass_${VERSION}_x64-setup.exe|windows-x86_64"
+  "HaioBypass_${VERSION}_x86-setup.exe|windows-i686"
   "HaioBypass_${VERSION}_amd64.AppImage|linux-x86_64"
   "HaioBypass_aarch64.app.tar.gz|darwin-aarch64"
   "HaioBypass_x64.app.tar.gz|darwin-x86_64"
