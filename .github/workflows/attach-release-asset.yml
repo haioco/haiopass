@@ -1,0 +1,53 @@
+name: Attach release asset
+
+# Uploads an artifact produced by an earlier workflow run to an existing
+# release, from a GitHub runner. Use this when the machine that has the
+# artifact cannot reach uploads.github.com (the body times out with HTTP 408).
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Workflow run id that produced the artifact"
+        required: true
+      artifact_name:
+        description: "Artifact name (e.g. haiopass-windows-x86)"
+        required: true
+      tag:
+        description: "Existing release tag (e.g. v3.1.0)"
+        required: true
+      asset_name:
+        description: "Optional filename to give the asset in the release"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: asset
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ls -l asset
+          f=$(find asset -maxdepth 1 -type f | head -1)
+          test -n "$f"
+          if [ -n "${{ inputs.asset_name }}" ]; then
+            mv "$f" "asset/${{ inputs.asset_name }}"
+            f="asset/${{ inputs.asset_name }}"
+          fi
+          echo ">> uploading $f to ${{ inputs.tag }}"
+          gh release upload "${{ inputs.tag }}" "$f" --repo "${{ github.repository }}" --clobber
+          gh release view "${{ inputs.tag }}" --repo "${{ github.repository }}" \
+            --json assets --jq '.assets[] | "\(.name)\t\(.size)\t\(.state)"'
