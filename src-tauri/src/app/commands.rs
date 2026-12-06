@@ -1,14 +1,12 @@
-use tauri::Manager;
-use tauri::Emitter;
-use crate::AppState;
+use crate::config;
 use crate::domains;
 use crate::proxy;
-use crate::config;
+use crate::AppState;
+use tauri::Emitter;
+use tauri::Manager;
 
 #[tauri::command]
-pub async fn enable_proxy(
-    app_handle: tauri::AppHandle,
-) -> Result<serde_json::Value, String> {
+pub async fn enable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
     let state = app_handle.state::<std::sync::Arc<AppState>>();
     let (configured_http_port, configured_socks_port) = {
         let config = state.config.read().await;
@@ -18,7 +16,7 @@ pub async fn enable_proxy(
         let config = state.config.read().await;
         config.get().enabled_presets.clone()
     };
-    let (cached, bypass_domains, proxy_consent, block_quic) = {
+    let (cached, bypass_domains, proxy_consent, block_quic, last_fetch) = {
         let config = state.config.read().await;
         let s = config.get();
         (
@@ -26,6 +24,7 @@ pub async fn enable_proxy(
             s.bypass_domains.clone(),
             s.proxy_consent,
             s.block_quic,
+            s.last_fetch,
         )
     };
 
@@ -36,8 +35,7 @@ pub async fn enable_proxy(
     let mut socks_port = configured_socks_port;
     if state.proxy.read().await.is_none() {
         let picked_http = crate::netfix::pick_port(configured_http_port, &[]);
-        let picked_socks =
-            crate::netfix::pick_port(configured_socks_port, &[picked_http]);
+        let picked_socks = crate::netfix::pick_port(configured_socks_port, &[picked_http]);
         if picked_http != configured_http_port || picked_socks != configured_socks_port {
             http_port = picked_http;
             socks_port = picked_socks;
@@ -54,7 +52,7 @@ pub async fn enable_proxy(
                 configured_socks_port,
                 socks_port
             );
-            let report = crate::netfix::port_report(http_port);
+            let report = crate::netfix::port_report(http_port, false);
             let _ = app_handle.emit(
                 "port:changed",
                 serde_json::json!({
@@ -68,12 +66,48 @@ pub async fn enable_proxy(
         }
     }
 
-    // 1. Determine domains (cache → fallback)
-    let domains = if cached.is_empty() {
-        domains::fallback::FALLBACK_DOMAINS.iter().map(|s| s.to_string()).collect::<Vec<_>>()
-    } else {
-        cached
-    };
+    // 1. Determine domains: fresh fetch → cache → hardcoded fallback.
+    //
+    // Fresh installs used to start the proxy with only the ~60 hardcoded
+    // domains and fetch the real list in the background *after* the user
+    // toggled on. For the first minute most sites fell through as DIRECT and
+    // failed — the classic «وصل است ولی هیچ سایتی باز نمی‌شود» report. Wait
+    // briefly for the real list instead, and fall back only if that fails.
+    let now_ts = chrono::Utc::now().timestamp();
+    let list_stale = last_fetch.is_none_or(|ts| now_ts.saturating_sub(ts) > 24 * 60 * 60);
+    let mut domains = cached;
+    let mut fetched_now = false;
+    let mut prefetch_error: Option<String> = None;
+    if domains.is_empty() || list_stale {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            domains::fetcher::fetch_domains(),
+        )
+        .await
+        {
+            Ok(Ok(list)) if !list.is_empty() => {
+                tracing::info!("Domain prefetch on enable: {} entries", list.len());
+                domains = list;
+                fetched_now = true;
+            }
+            Ok(Ok(_)) => prefetch_error = Some("empty domain list".into()),
+            Ok(Err(e)) => {
+                tracing::warn!("Domain prefetch failed: {}", e);
+                prefetch_error = Some(e);
+            }
+            Err(_) => {
+                tracing::warn!("Domain prefetch timed out; using cache/fallback");
+                prefetch_error = Some("prefetch timed out".into());
+            }
+        }
+    }
+    let using_fallback = domains.is_empty();
+    if using_fallback {
+        domains = domains::fallback::FALLBACK_DOMAINS
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
+    }
 
     // 2. Activate the in-process tunnel — no binary to extract, no port to
     //    wait for. New proxied connections read this config as they dial.
@@ -134,13 +168,17 @@ pub async fn enable_proxy(
     if proxy_consent {
         let mut os_proxy = state.os_proxy.write().await;
         os_proxy.backup().await.map_err(|e| e.to_string())?;
-        os_proxy.apply(format!("127.0.0.1:{}", http_port))
+        os_proxy
+            .apply(format!("127.0.0.1:{}", http_port))
             .await
             .map_err(|e| e.to_string())?;
     } else {
-        let _ = app_handle.emit("consent:os-proxy", serde_json::json!({
-            "httpPort": http_port,
-        }));
+        let _ = app_handle.emit(
+            "consent:os-proxy",
+            serde_json::json!({
+                "httpPort": http_port,
+            }),
+        );
     }
 
     // QUIC (UDP 443) block: an elevated firewall change, applied only when
@@ -154,7 +192,8 @@ pub async fn enable_proxy(
     {
         let mut app_proxy = state.app_proxy.write().await;
         let proxy_addr = format!("127.0.0.1:{}", http_port);
-        app_proxy.apply_all(&presets, &proxy_addr)
+        app_proxy
+            .apply_all(&presets, &proxy_addr)
             .await
             .map_err(|e| e.to_string())?;
     }
@@ -166,7 +205,17 @@ pub async fn enable_proxy(
     {
         let mut config = state.config.write().await;
         config.get_mut().enabled = true;
-        config.get_mut().cached_domains = domains;
+        config.get_mut().cached_domains = domains.clone();
+        if fetched_now {
+            config.get_mut().last_fetch = Some(chrono::Utc::now().timestamp());
+            config.get_mut().using_fallback = false;
+            config.get_mut().using_cache = false;
+            config.get_mut().last_fetch_error = None;
+        } else if let Some(err) = prefetch_error {
+            config.get_mut().last_fetch_error = Some(err);
+            config.get_mut().using_fallback = using_fallback;
+            config.get_mut().using_cache = !using_fallback;
+        }
         config.save().map_err(|e| e.to_string())?;
     }
 
@@ -179,7 +228,10 @@ pub async fn enable_proxy(
         if let Some(handle) = interval_handle.take() {
             handle.abort();
         }
-        *interval_handle = Some(start_refresh_interval(arc_state.clone(), app_handle.clone()));
+        *interval_handle = Some(start_refresh_interval(
+            arc_state.clone(),
+            app_handle.clone(),
+        ));
     }
 
     // 9. Start health monitor (every 30s), same single-owner rule.
@@ -191,13 +243,14 @@ pub async fn enable_proxy(
         *health_handle = Some(start_health_monitor(arc_state.clone(), app_handle.clone()));
     }
 
-    // 10. Refresh the remote domain list in the background. The proxy is
-    //     already serving traffic at this point; waiting for this fetch made
-    //     the toggle hang for up to 10s on a slow network.
-    tauri::async_runtime::spawn(refresh_domains_inner(
-        state.inner().clone(),
-        app_handle.clone(),
-    ));
+    // 10. Refresh the remote domain list in the background, unless we just
+    //     fetched a fresh one during enable.
+    if !fetched_now {
+        tauri::async_runtime::spawn(refresh_domains_inner(
+            state.inner().clone(),
+            app_handle.clone(),
+        ));
+    }
 
     // 11. Emit status
     let _ = app_handle.emit("status:update", serde_json::json!({"enabled": true}));
@@ -207,9 +260,7 @@ pub async fn enable_proxy(
 }
 
 #[tauri::command]
-pub async fn disable_proxy(
-    app_handle: tauri::AppHandle,
-) -> Result<serde_json::Value, String> {
+pub async fn disable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
     let state = app_handle.state::<std::sync::Arc<AppState>>();
     // Mark disabled FIRST so health-monitor / watchdog see enabled==false
     // and do not restart the VPN right after we stop it.
@@ -342,8 +393,7 @@ pub async fn test_connection(
     // Check the tunnel end to end as well as the local port. Checking only the
     // local port reported "connected" even when the remote server was
     // unreachable; a TLS-only probe reported "connected" for an expired key.
-    let health =
-        crate::health::check_gate_health_deep(http_port, gate_config.as_ref()).await;
+    let health = crate::health::check_gate_health_deep(http_port, gate_config.as_ref()).await;
 
     Ok(serde_json::json!({
         "ok": health.all_healthy,
@@ -367,11 +417,90 @@ pub async fn network_diagnostics(
         let config = state.config.read().await;
         (config.get().http_proxy_port, config.get().proxy_port)
     };
+    let http_listening = state.proxy.read().await.is_some();
+    let socks_listening = state.socks5.read().await.is_some();
+    let recent_failures = {
+        let proxy = state.proxy.read().await;
+        proxy
+            .as_ref()
+            .map(|p| p.recent_failures())
+            .unwrap_or_default()
+    };
     Ok(serde_json::json!({
         "platform": std::env::consts::OS,
-        "http": crate::netfix::port_report(http_port),
-        "socks": crate::netfix::port_report(socks_port),
+        "http": crate::netfix::port_report(http_port, http_listening),
+        "socks": crate::netfix::port_report(socks_port, socks_listening),
+        "recentFailures": recent_failures,
         "updaterEndpoint": "https://my.haio.ir/downloads/haiopass/latest.json",
+    }))
+}
+
+/// Explain whether a hostname is routed through the tunnel. Works while the
+/// bypass is off (uses the cached list), so support can answer "does this site
+/// go through Haio?" without asking the user to toggle anything.
+#[tauri::command]
+pub async fn check_domain(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+    domain: String,
+) -> Result<serde_json::Value, String> {
+    let input = domain.trim();
+    if input.is_empty() {
+        return Err("دامنه را وارد کنید".into());
+    }
+    // Accept `example.com`, `https://example.com/path` and `host:port`.
+    let candidate = if input.contains("://") {
+        input.to_string()
+    } else {
+        format!("http://{}", input)
+    };
+    let parsed = url::Url::parse(&candidate).map_err(|_| "دامنه معتبر نیست".to_string())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "دامنه معتبر نیست".to_string())?
+        .to_ascii_lowercase();
+
+    let (cached, bypass, using_fallback, last_fetch, enabled) = {
+        let config = state.config.read().await;
+        let s = config.get();
+        (
+            s.cached_domains.clone(),
+            s.bypass_domains.clone(),
+            s.using_fallback,
+            s.last_fetch,
+            s.enabled,
+        )
+    };
+    let domains = if cached.is_empty() {
+        domains::fallback::FALLBACK_DOMAINS
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+    } else {
+        cached
+    };
+
+    let router = proxy::router::DomainRouter::new(domains.clone(), bypass);
+    let explanation = router.explain(&host);
+    let proxied = explanation.route == proxy::router::Route::Tunnel;
+    let bypassed = !proxied && explanation.matched.is_some();
+    let reason = if proxied {
+        "matched"
+    } else if bypassed {
+        "bypassed"
+    } else {
+        "not_listed"
+    };
+
+    Ok(serde_json::json!({
+        "domain": host,
+        "proxied": proxied,
+        "bypassed": bypassed,
+        "matchedRule": explanation.matched,
+        "reason": reason,
+        "totalDomains": domains.len(),
+        "usingFallback": using_fallback,
+        "lastFetch": last_fetch,
+        "enabled": enabled,
     }))
 }
 
@@ -392,9 +521,20 @@ pub async fn collect_diagnostics(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, std::sync::Arc<AppState>>,
 ) -> Result<serde_json::Value, String> {
-    let (http_port, socks_port, enabled, gate_config, config_source, domain_count,
-         bypass_count, presets, preset_revision, last_fetch, using_fallback,
-         haiogate_account_id) = {
+    let (
+        http_port,
+        socks_port,
+        enabled,
+        gate_config,
+        config_source,
+        domain_count,
+        bypass_count,
+        presets,
+        preset_revision,
+        last_fetch,
+        using_fallback,
+        haiogate_account_id,
+    ) = {
         let config = state.config.read().await;
         let s = config.get();
         (
@@ -413,8 +553,17 @@ pub async fn collect_diagnostics(
         )
     };
 
-    let health =
-        crate::health::check_gate_health_deep(http_port, gate_config.as_ref()).await;
+    let health = crate::health::check_gate_health_deep(http_port, gate_config.as_ref()).await;
+
+    let http_listening = state.proxy.read().await.is_some();
+    let socks_listening = state.socks5.read().await.is_some();
+    let recent_failures = {
+        let proxy = state.proxy.read().await;
+        proxy
+            .as_ref()
+            .map(|p| p.recent_failures())
+            .unwrap_or_default()
+    };
 
     let now = chrono::Local::now();
     let report = serde_json::json!({
@@ -426,8 +575,8 @@ pub async fn collect_diagnostics(
         "configSource": config_source,
         "haiogateAccountId": haiogate_account_id,
         "ports": {
-            "http": crate::netfix::port_report(http_port),
-            "socks": crate::netfix::port_report(socks_port),
+            "http": crate::netfix::port_report(http_port, http_listening),
+            "socks": crate::netfix::port_report(socks_port, socks_listening),
         },
         "domains": {
             "count": domain_count,
@@ -446,6 +595,11 @@ pub async fn collect_diagnostics(
             "tunneledConnections": crate::gate::client::DIAL_COUNT.load(std::sync::atomic::Ordering::Relaxed),
             "lastActivityEpoch": crate::gate::client::LAST_ACTIVITY_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
         },
+        // Destinations the proxy could not deliver, newest first. A `direct`
+        // entry means the host is not in the tunnel list (or bypassed);
+        // `tunnel` means the gate dial failed. This is the evidence support
+        // needs to add a missing domain instead of guessing.
+        "recentFailures": recent_failures,
         // Server name/port only: the password stays out of the bundle.
         "gate": gate_config.map(|cfg| serde_json::json!({
             "server": cfg.server,
@@ -457,10 +611,7 @@ pub async fn collect_diagnostics(
 
     let dir = config::Store::config_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!(
-        "diagnostics-{}.json",
-        now.format("%Y%m%d-%H%M%S")
-    ));
+    let path = dir.join(format!("diagnostics-{}.json", now.format("%Y%m%d-%H%M%S")));
     let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     std::fs::write(&path, &text).map_err(|e| e.to_string())?;
 
@@ -476,8 +627,8 @@ pub async fn save_config(
     state: tauri::State<'_, std::sync::Arc<AppState>>,
     access_url: String,
 ) -> Result<serde_json::Value, String> {
-    let parsed = crate::config::access_url::parse_access_url(&access_url)
-        .ok_or("Invalid access key")?;
+    let parsed =
+        crate::config::access_url::parse_access_url(&access_url).ok_or("Invalid access key")?;
 
     // A manually pasted key is never certificate-bound: delete any enrolled
     // device key and its public metadata before installing it.
@@ -753,7 +904,8 @@ pub async fn set_proxy_consent(
         };
         let mut os_proxy = state.os_proxy.write().await;
         os_proxy.backup().await.map_err(|e| e.to_string())?;
-        os_proxy.apply(format!("127.0.0.1:{}", http_port))
+        os_proxy
+            .apply(format!("127.0.0.1:{}", http_port))
             .await
             .map_err(|e| e.to_string())?;
     } else if !consent {
@@ -762,9 +914,12 @@ pub async fn set_proxy_consent(
         os_proxy.clear().await.map_err(|e| e.to_string())?;
     }
 
-    let _ = app_handle.emit("status:update", serde_json::json!({
-        "enabled": enabled,
-    }));
+    let _ = app_handle.emit(
+        "status:update",
+        serde_json::json!({
+            "enabled": enabled,
+        }),
+    );
 
     Ok(serde_json::json!({ "success": true }))
 }
@@ -930,9 +1085,7 @@ pub async fn launch_app(
 }
 
 #[tauri::command]
-pub async fn refresh_domains(
-    app_handle: tauri::AppHandle,
-) -> Result<serde_json::Value, String> {
+pub async fn refresh_domains(app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
     let state = app_handle.state::<std::sync::Arc<AppState>>();
     refresh_domains_inner(state.inner().clone(), app_handle).await;
     Ok(serde_json::json!({ "success": true }))
@@ -983,9 +1136,7 @@ pub async fn set_proxy_port(
 }
 
 #[tauri::command]
-pub async fn check_for_updates(
-    app_handle: tauri::AppHandle,
-) -> Result<serde_json::Value, String> {
+pub async fn check_for_updates(app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
     let current = app_handle.package_info().version.to_string();
     match crate::updater::check(&app_handle).await {
         Ok(Some(update)) => Ok(serde_json::json!({
@@ -1122,11 +1273,26 @@ fn start_health_monitor(
             // stays cheap so an idle session does not burn quota. The deep
             // result is what distinguishes a refused key from a working
             // tunnel, and it is also refreshed on every manual test.
-            let health = if ticks.is_multiple_of(10) {
+            let deep = ticks.is_multiple_of(10);
+            let mut health = if deep {
                 crate::health::check_gate_health_deep(http_port, gate_config.as_ref()).await
             } else {
                 crate::health::check_gate_health(http_port, gate_config.as_ref()).await
             };
+            // One dropped TLS probe is not an outage. Confirm a
+            // ServerUnreachable verdict with a second attempt before counting
+            // it; local-listener and auth-refusal verdicts are definitive.
+            if matches!(
+                health.state,
+                crate::health::ConnectionState::ServerUnreachable
+            ) {
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                health = if deep {
+                    crate::health::check_gate_health_deep(http_port, gate_config.as_ref()).await
+                } else {
+                    crate::health::check_gate_health(http_port, gate_config.as_ref()).await
+                };
+            }
             let payload = serde_json::json!({
                 "ok": health.all_healthy,
                 "httpPort": http_port,
@@ -1141,7 +1307,10 @@ fn start_health_monitor(
 
             if !health.is_failure() {
                 if consecutive_failures > 0 {
-                    tracing::info!("Health check recovered after {} failures", consecutive_failures);
+                    tracing::info!(
+                        "Health check recovered after {} failures",
+                        consecutive_failures
+                    );
                 }
                 consecutive_failures = 0;
                 let _ = app_handle.emit("health:check", payload);
@@ -1163,22 +1332,25 @@ fn start_health_monitor(
                 // no process to respawn, and restart-on-failure is itself a
                 // backdoor-shaped behaviour. Tell the UI and let the user
                 // decide to reconnect.
-                if consecutive_failures >= 2 {
-                    let _ = app_handle.emit("health:failed", serde_json::json!({
-                        "consecutiveFailures": consecutive_failures,
-                        "state": health.state,
-                        "message": health.message(),
-                    }));
+                // Three consecutive confirmed failures (90 s) before raising
+                // the alarm. The old threshold of two turned one flaky probe
+                // into a "server unreachable" banner while traffic flowed.
+                if consecutive_failures >= 3 {
+                    let _ = app_handle.emit(
+                        "health:failed",
+                        serde_json::json!({
+                            "consecutiveFailures": consecutive_failures,
+                            "state": health.state,
+                            "message": health.message(),
+                        }),
+                    );
                 }
             }
         }
     })
 }
 
-pub async fn refresh_domains_inner(
-    state: std::sync::Arc<AppState>,
-    app_handle: tauri::AppHandle,
-) {
+pub async fn refresh_domains_inner(state: std::sync::Arc<AppState>, app_handle: tauri::AppHandle) {
     match domains::fetcher::fetch_domains().await {
         Ok(domains) => {
             tracing::info!("Fetched {} domains", domains.len());
@@ -1215,13 +1387,16 @@ pub async fn refresh_domains_inner(
                 (previous.len(), added, removed)
             };
 
-            let _ = app_handle.emit("domains:updated", serde_json::json!({
-                "count": state.config.read().await.get().cached_domains.len(),
-                "previousCount": previous_len,
-                "added": added,
-                "removed": removed,
-                "usingFallback": false,
-            }));
+            let _ = app_handle.emit(
+                "domains:updated",
+                serde_json::json!({
+                    "count": state.config.read().await.get().cached_domains.len(),
+                    "previousCount": previous_len,
+                    "added": added,
+                    "removed": removed,
+                    "usingFallback": false,
+                }),
+            );
         }
         Err(e) => {
             tracing::warn!("Domain fetch failed: {}", e);

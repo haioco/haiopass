@@ -27,27 +27,36 @@ impl RuleSet {
         Self { entries }
     }
 
-    /// True when `host` is an entry or a subdomain of an entry.
+    /// The entry that covers `host`, if any.
     ///
     /// Walks the host's label suffixes (`a.b.example.com` → `b.example.com`
     /// → `example.com` → `com`) and does only hash lookups: no allocations
     /// and O(number of labels) regardless of how large the list is.
-    fn matches(&self, host: &str) -> bool {
+    fn matching_entry(&self, host: &str) -> Option<&str> {
         if self.entries.is_empty() {
-            return false;
+            return None;
         }
-        if self.entries.contains(host) {
-            return true;
+        if let Some(entry) = self.entries.get(host) {
+            return Some(entry.as_str());
         }
         let mut rest = host;
         while let Some((_, tail)) = rest.split_once('.') {
             rest = tail;
-            if self.entries.contains(rest) {
-                return true;
+            if let Some(entry) = self.entries.get(rest) {
+                return Some(entry.as_str());
             }
         }
-        false
+        None
     }
+}
+
+/// Why a host is (or is not) routed through the tunnel. Used by the
+/// user-facing domain checker so support can answer "will this site work?".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteMatch {
+    pub route: Route,
+    /// The list entry that decided the route (`None` = not listed anywhere).
+    pub matched: Option<String>,
 }
 
 /// Immutable snapshot of every routing rule. Replaced atomically, so an
@@ -60,16 +69,29 @@ struct Rules {
 
 impl Rules {
     fn route(&self, host: &str) -> Route {
+        self.explain(host).route
+    }
+
+    fn explain(&self, host: &str) -> RouteMatch {
         let normalized = normalize_host(host);
         let host = normalized.as_ref();
         // Exclusions always win, even when the host is also listed as proxied.
-        if self.bypass.matches(host) {
-            return Route::Direct;
+        if let Some(matched) = self.bypass.matching_entry(host) {
+            return RouteMatch {
+                route: Route::Direct,
+                matched: Some(matched.to_string()),
+            };
         }
-        if self.include.matches(host) {
-            return Route::Tunnel;
+        if let Some(matched) = self.include.matching_entry(host) {
+            return RouteMatch {
+                route: Route::Tunnel,
+                matched: Some(matched.to_string()),
+            };
         }
-        Route::Direct
+        RouteMatch {
+            route: Route::Direct,
+            matched: None,
+        }
     }
 }
 
@@ -122,6 +144,11 @@ impl DomainRouter {
 
     pub fn route(&self, host: &str) -> Route {
         self.current().route(host)
+    }
+
+    /// Full routing explanation for a single host (used by `check_domain`).
+    pub fn explain(&self, host: &str) -> RouteMatch {
+        self.current().explain(host)
     }
 
     pub fn should_proxy(&self, host: &str) -> bool {
@@ -238,5 +265,31 @@ mod tests {
     fn empty_rules_route_everything_direct() {
         let r = router(&[], &[]);
         assert_eq!(r.route("example.com"), Route::Direct);
+    }
+
+    #[test]
+    fn explain_names_the_matching_entry() {
+        let r = router(&["google.com"], &["ads.google.com"]);
+        assert_eq!(
+            r.explain("www.google.com"),
+            RouteMatch {
+                route: Route::Tunnel,
+                matched: Some("google.com".into())
+            }
+        );
+        assert_eq!(
+            r.explain("beacon.ads.google.com"),
+            RouteMatch {
+                route: Route::Direct,
+                matched: Some("ads.google.com".into())
+            }
+        );
+        assert_eq!(
+            r.explain("example.com"),
+            RouteMatch {
+                route: Route::Direct,
+                matched: None
+            }
+        );
     }
 }

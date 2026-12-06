@@ -111,7 +111,15 @@ pub async fn check_gate_health_deep(
         };
     };
 
-    let probe = crate::gate::client::probe_auth(cfg).await;
+    let mut probe = crate::gate::client::probe_auth(cfg).await;
+    // A single dropped probe used to mark the whole session unreachable while
+    // real traffic was flowing (ticket 18629201: alarm at 1.14 GB of usage).
+    // One transport-level failure is not a verdict; retry once before
+    // reporting ServerUnreachable. A refusal is a definitive answer, no retry.
+    if probe == AuthProbe::Unreachable {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        probe = crate::gate::client::probe_auth(cfg).await;
+    }
     let (tunnel_ok, authenticated, state) = match probe {
         AuthProbe::Ok => (true, Some(true), ConnectionState::Connected),
         AuthProbe::Rejected => (true, Some(false), ConnectionState::AuthRejected),
@@ -158,7 +166,7 @@ impl GateHealthResult {
                 "کلید پذیرفته نشد: منقضی شده، حذف شده یا حجم تمام شده است"
             }
             ConnectionState::ServerUnreachable => {
-                "به سرور تونل نمی‌رسیم؛ احتمالاً مسیر اینترنت بین‌الملل قطع است"
+                "به سرور تونل نمی‌رسیم؛ اتصال اینترنت یا مسیر بین‌الملل را بررسی کنید"
             }
             ConnectionState::ProxyDown => "پروکسی محلی بالا نیست؛ پورت اشغال شده است",
             ConnectionState::NoConfig => "کلید اتصال تنظیم نشده است",

@@ -3,6 +3,34 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
+## 3.2.0 — 2026-12-06
+
+Support-ticket follow-up: fewer «وصل است ولی سایتی باز نمی‌شود» reports, and
+diagnostics that point at the real failing host.
+
+- **First-run domain list:** enabling the proxy now waits up to 6 s for the real
+  remote list when the cache is empty or older than 24 h, instead of serving
+  only the small hardcoded fallback during the user's first test.
+- **Fallback list is sanction-only:** AI, developer, cloud and game platforms
+  that block Iranian IPs. Censored-but-not-sanctioned sites are deliberately
+  excluded; the remote master list remains authoritative.
+- **Domain coverage checker:** Settings → Diagnostics can answer whether a host
+  is tunneled, bypassed, or not listed, and copies a ready-made support request
+  for missing domains.
+- **Truthful diagnostics:** `ports.*.available` no longer reports `false` just
+  because the app itself holds the port; added `bindable` / `listeningByApp`
+  and a `recentFailures` list (host, route, time) to the support bundle.
+- **Fewer false alarms:** a failed health probe is retried once, and
+  `health:failed` is emitted only after three consecutive confirmed failures
+  (90 s) instead of two.
+- **Fixed:** IPv6 literals in CONNECT targets (`[::1]`) are encoded correctly.
+- **Fixed:** request heads up to 64 KiB are accepted; oversized heads get a
+  proper `431 Request Header Fields Too Large` instead of a silent close
+  (`ERR_EMPTY_RESPONSE`).
+- Removed the dead GitHub domain-list fallback URL (404).
+- 165 desktop tests pass; `cargo clippy -D warnings` and the frontend build are
+  clean.
+
 ## 3.1.0 — 2026-12-02
 
 - New `haiobypass-headless` binary: a GUI-free HTTP/SOCKS5 selective proxy for

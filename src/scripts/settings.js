@@ -270,6 +270,63 @@ if (btnRepairNetwork) {
   });
 }
 
+// Domain coverage check: tells the user (and support) whether a site is on
+// the tunnel list before blaming the tunnel for a site that was never routed.
+const domainCheckInput = document.getElementById('domainCheckInput');
+const btnCheckDomain = document.getElementById('btnCheckDomain');
+const domainCheckResult = document.getElementById('domainCheckResult');
+const btnCopyDomainRequest = document.getElementById('btnCopyDomainRequest');
+let lastCheckedDomain = '';
+
+async function runDomainCheck() {
+  const domain = domainCheckInput?.value.trim();
+  if (!domain || !btnCheckDomain || !domainCheckResult) return;
+  btnCheckDomain.disabled = true;
+  domainCheckResult.classList.remove('hidden', 'ok', 'warn');
+  btnCopyDomainRequest?.classList.add('hidden');
+  try {
+    const result = await invoke('check_domain', { domain });
+    lastCheckedDomain = result.domain || domain;
+    const text = result.proxied
+      ? t().domainProxied
+      : result.bypassed
+        ? t().domainBypassed
+        : t().domainNotListed;
+    domainCheckResult.textContent = `${lastCheckedDomain}: ${text}`;
+    domainCheckResult.classList.add(result.proxied ? 'ok' : 'warn');
+    if (!result.proxied) btnCopyDomainRequest?.classList.remove('hidden');
+  } catch (error) {
+    domainCheckResult.textContent = String(error) || t().unknownError;
+    domainCheckResult.classList.add('warn');
+  } finally {
+    btnCheckDomain.disabled = false;
+  }
+}
+
+if (btnCheckDomain) {
+  btnCheckDomain.addEventListener('click', runDomainCheck);
+  domainCheckInput?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      runDomainCheck();
+    }
+  });
+}
+
+if (btnCopyDomainRequest) {
+  btnCopyDomainRequest.addEventListener('click', async () => {
+    if (!lastCheckedDomain) return;
+    const request =
+      document.documentElement.lang === 'fa'
+        ? `سلام، لطفاً دامنه ${lastCheckedDomain} را به فهرست تحریم‌شکن اضافه کنید. برنامه می‌گوید این دامنه در تونل نیست و سایت باز نمی‌شود.`
+        : `Please add ${lastCheckedDomain} to the anti-sanction tunnel list. The app says it is not routed through the tunnel and the site does not open.`;
+    const copied = await copyText(request);
+    if (typeof window.showAppNotice === 'function') {
+      window.showAppNotice(copied ? t().domainRequestCopied : request);
+    }
+  });
+}
+
 // OS proxy consent: shown once before the first system proxy takeover.
 const consentModal = document.getElementById('consentModal');
 if (consentModal) {

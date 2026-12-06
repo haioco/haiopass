@@ -1,5 +1,6 @@
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, RwLock};
@@ -14,6 +15,12 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Larger than tokio's 8 KiB default: the tunnel carries TLS records and
 /// media, where a bigger buffer cuts syscalls and wake-ups noticeably.
 const STREAM_BUFFER_SIZE: usize = 32 * 1024;
+/// How many failed destinations to keep for the support bundle. A failure is
+/// traffic the proxy could not deliver — either a whitelist gap (direct dial
+/// from Iran) or a dead gate path. Support used to have no evidence at all.
+const RECENT_FAILURE_LIMIT: usize = 50;
+
+type FailureRecord = (String, &'static str, i64);
 
 pub struct ProxyServer {
     handle: Option<tokio::task::JoinHandle<()>>,
@@ -26,6 +33,7 @@ pub struct ProxyServer {
     running: Arc<RwLock<bool>>,
     notify: Arc<Notify>,
     pac_cache: Arc<RwLock<Option<String>>>,
+    recent_failures: Arc<Mutex<VecDeque<FailureRecord>>>,
 }
 
 impl ProxyServer {
@@ -39,6 +47,7 @@ impl ProxyServer {
             running: Arc::new(RwLock::new(false)),
             notify: Arc::new(Notify::new()),
             pac_cache: Arc::new(RwLock::new(None)),
+            recent_failures: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -62,6 +71,24 @@ impl ProxyServer {
         *self.pac_cache.write().await = None;
     }
 
+    /// Failed destinations, newest first. Exposed in the support bundle so a
+    /// "site does not open" report includes the host the proxy actually tried.
+    pub fn recent_failures(&self) -> Vec<serde_json::Value> {
+        let list = self
+            .recent_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        list.iter()
+            .map(|(host, route, at)| {
+                serde_json::json!({
+                    "host": host,
+                    "route": route,
+                    "atEpoch": at,
+                })
+            })
+            .collect()
+    }
+
     pub async fn start(&mut self) -> crate::error::Result<()> {
         if *self.running.read().await {
             return Ok(());
@@ -80,6 +107,7 @@ impl ProxyServer {
         let port = self.port;
         let notify = self.notify.clone();
         let pac_cache = self.pac_cache.clone();
+        let recent_failures = self.recent_failures.clone();
 
         let handle = tokio::spawn(async move {
             tracing::info!("HTTP proxy listening on {}", addr);
@@ -95,12 +123,14 @@ impl ProxyServer {
                                 let router = router.clone();
                                 let gate_config = gate_config.clone();
                                 let pac_cache = pac_cache.clone();
+                                let recent_failures = recent_failures.clone();
                                 tokio::spawn(handle_connection(
                                     stream,
                                     router,
                                     gate_config,
                                     port,
                                     pac_cache,
+                                    recent_failures,
                                 ));
                             }
                             Err(e) => {
@@ -162,12 +192,31 @@ async fn dial_gate(
     }
 }
 
+fn record_failure(recent: &Mutex<VecDeque<FailureRecord>>, host: &str, route: &'static str) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_ascii_lowercase();
+    let mut list = recent
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    list.retain(|(h, r, _)| !(h == &host && *r == route));
+    list.push_front((host, route, now));
+    list.truncate(RECENT_FAILURE_LIMIT);
+}
+
 async fn handle_connection(
     stream: tokio::net::TcpStream,
     router: Arc<DomainRouter>,
     gate_config: SharedGateConfig,
     pac_port: u16,
     pac_cache: Arc<RwLock<Option<String>>>,
+    recent_failures: Arc<Mutex<VecDeque<FailureRecord>>>,
 ) {
     // Read the request line and all headers with a timeout.
     let (head, stream) =
@@ -245,6 +294,7 @@ async fn handle_connection(
                 }
                 Err(e) => {
                     tracing::error!("Tunnel connect to {}:{} failed: {}", host, port, e);
+                    record_failure(&recent_failures, &host, "tunnel");
                     let _ = stream
                         .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                         .await;
@@ -265,6 +315,7 @@ async fn handle_connection(
                 }
                 Err(e) => {
                     tracing::error!("Direct connect to {}:{} failed: {}", host, port, e);
+                    record_failure(&recent_failures, &host, "direct");
                     let _ = stream
                         .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                         .await;
@@ -302,6 +353,7 @@ async fn handle_connection(
             }
             Err(e) => {
                 tracing::error!("Tunnel connect to {}:{} failed: {}", host, port, e);
+                record_failure(&recent_failures, &host, "tunnel");
                 let _ = stream
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                     .await;
@@ -321,6 +373,7 @@ async fn handle_connection(
             }
             Err(e) => {
                 tracing::error!("Direct connect to {}:{} failed: {}", host, port, e);
+                record_failure(&recent_failures, &host, "direct");
                 let _ = stream
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                     .await;
@@ -383,7 +436,7 @@ where
     }
 }
 
-const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 struct HttpHead {
     request_line: String,
@@ -436,6 +489,14 @@ async fn read_http_head(
         }
 
         if buf.len() >= MAX_HEADER_BYTES {
+            // A browser with a large cookie jar can exceed the cap. The old
+            // code closed the socket with no response, which Chromium showed
+            // as ERR_EMPTY_RESPONSE; answer with a proper 431 instead.
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
             return Err(crate::error::HaioError::Proxy("Headers too large".into()));
         }
 

@@ -198,6 +198,13 @@ fn password_hex(password: &str) -> String {
 
 /// Append the SOCKS5 address encoding of `host:port` (ATYP + ADDR + PORT).
 fn push_address(out: &mut Vec<u8>, host: &str, port: u16) {
+    // CONNECT targets arrive as `[::1]`; the wire encoding carries the raw
+    // address, so strip URL-style brackets before parsing. Without this the
+    // parse failed and an IPv6 literal was sent as a 10-byte domain name.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
     if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
         out.push(ATYP_IPV4);
         out.extend_from_slice(&v4.octets());
@@ -466,6 +473,17 @@ mod tests {
     fn address_encoding_ipv6() {
         let mut out = Vec::new();
         push_address(&mut out, "::1", 443);
+        let mut expect = vec![ATYP_IPV6];
+        expect.extend_from_slice(&[0u8; 15]);
+        expect.push(1);
+        expect.extend_from_slice(&443u16.to_be_bytes());
+        assert_eq!(out, expect);
+    }
+
+    #[test]
+    fn address_encoding_ipv6_bracketed_connect_target() {
+        let mut out = Vec::new();
+        push_address(&mut out, "[::1]", 443);
         let mut expect = vec![ATYP_IPV6];
         expect.extend_from_slice(&[0u8; 15]);
         expect.push(1);

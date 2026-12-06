@@ -156,6 +156,7 @@ pub fn run() {
             app::commands::get_status,
             app::commands::test_connection,
             app::commands::network_diagnostics,
+            app::commands::check_domain,
             app::commands::repair_winnat,
             app::commands::collect_diagnostics,
             app::commands::save_config,

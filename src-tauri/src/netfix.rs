@@ -131,12 +131,20 @@ pub fn excluded_tcp_ranges() -> Vec<PortRange> {
 /// Ports currently in use by our own processes, and whether the OS reserved
 /// them. Used by the diagnostics bundle and by `enable_proxy` when explaining
 /// a moved port to the user.
-pub fn port_report(port: u16) -> serde_json::Value {
+///
+/// `listening_by_app` matters: when the bypass is on, *we* hold 11032, so a
+/// plain bind probe says "unavailable". Support read that as a broken port for
+/// months. `available` now means "usable by the app" (we own it, or it is
+/// free), while `bindable` keeps the raw bind result for diagnostics.
+pub fn port_report(port: u16, listening_by_app: bool) -> serde_json::Value {
     let ranges = excluded_tcp_ranges();
     let reserved = ranges.iter().find(|range| range.contains(port)).copied();
+    let bindable = port_available(port);
     serde_json::json!({
         "port": port,
-        "available": port_available(port),
+        "available": listening_by_app || bindable,
+        "bindable": bindable,
+        "listeningByApp": listening_by_app,
         "excluded": reserved.is_some(),
         "excludedRange": reserved.map(|r| serde_json::json!({ "start": r.start, "end": r.end })),
         "excludedRanges": ranges.iter().map(|r| serde_json::json!({ "start": r.start, "end": r.end })).collect::<Vec<_>>(),

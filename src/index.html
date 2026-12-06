@@ -562,6 +562,20 @@
               <button class="btn primary sm" id="btnCopyDiagnostics" type="button" data-i18n="copyDiagnostics">Copy diagnostics report</button>
               <button class="btn ghost sm" id="btnRepairNetwork" type="button" data-i18n="networkRepair">Repair Windows networking (winnat)</button>
               <small class="setup-desc" data-i18n="networkRepairHint">If you see error 10013 or a reserved port, run this as administrator.</small>
+              <div class="domain-check">
+                <input
+                  type="text"
+                  id="domainCheckInput"
+                  class="text-input"
+                  spellcheck="false"
+                  autocomplete="off"
+                  dir="ltr"
+                  placeholder="chatgpt.com"
+                  data-i18n-placeholder="domainCheckPlaceholder" />
+                <button class="btn ghost sm" id="btnCheckDomain" type="button" data-i18n="checkDomain">Check domain</button>
+              </div>
+              <p class="domain-check-result hidden" id="domainCheckResult"></p>
+              <button class="btn ghost sm hidden" id="btnCopyDomainRequest" type="button" data-i18n="copyDomainRequest">Copy domain request</button>
             </div>
           </div>
 
