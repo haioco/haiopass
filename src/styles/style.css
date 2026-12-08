@@ -2438,6 +2438,16 @@ label.setting-row { cursor: pointer; }
 .per-app-add { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
 .per-app-add-actions { display: flex; gap: 8px; }
 .per-app-add-actions .btn { flex: 1; }
+.per-app-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-2);
+  line-height: 1.4;
+  cursor: pointer;
+}
+.per-app-check input { margin: 1px 0 0; accent-color: var(--accent, #3b82f6); }
 .per-app-running { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
 .per-app-running-list {
   display: flex;

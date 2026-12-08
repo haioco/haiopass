@@ -33,6 +33,18 @@ pub enum ConfigSource {
     Haiogate,
 }
 
+/// How a saved app is started. `Path` is an executable (including a
+/// `.AppImage`); `Flatpak`/`Snap` store the sandboxed app id/name because the
+/// inner executable cannot be launched from the host.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum PerAppKind {
+    #[default]
+    Path,
+    Flatpak,
+    Snap,
+}
+
 /// A user-saved application that can be launched through the tunnel with one
 /// click. Phase 1 is driver-free: the child process gets proxy env vars and,
 /// for Chromium/Electron apps, Chromium's `--proxy-server` flags.
@@ -41,7 +53,14 @@ pub enum ConfigSource {
 pub struct PerAppEntry {
     pub id: String,
     pub name: String,
+    /// Executable path for `path`, Flatpak app id for `flatpak`, snap name for
+    /// `snap`.
     pub path: String,
+    #[serde(default)]
+    pub kind: PerAppKind,
+    /// `None` = auto-detect; `Some(false)`/`Some(true)` force the decision.
+    #[serde(default)]
+    pub chromium: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,6 +254,8 @@ mod tests {
                 id: "a".into(),
                 name: "Cursor".into(),
                 path: "/tmp/Cursor".into(),
+                kind: PerAppKind::Path,
+                chromium: None,
             }],
             ..Default::default()
         };

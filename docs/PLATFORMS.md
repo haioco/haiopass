@@ -43,8 +43,22 @@ a bundled `resources/app.asar`, …) additionally receive
 `--proxy-server=http://127.0.0.1:<http port>`, because their network stack
 ignores the environment variables.
 
-Limits: this is launch-time configuration. A process that is already running,
-and helper processes an app starts on its own (Node language servers, updater
-daemons), may not inherit the proxy. Transparent per-process capture needs a
-signed TUN/WFP driver with admin rights — out of scope for this release and not
-promised in the UI.
+Already-running apps: Electron is single-instance, so relaunching a running app
+only focuses the old window and silently keeps its old network settings. The
+launcher detects the running process tree and offers «بستن و اجرای مجدد»;
+confirming it stops the app and everything it started (helper processes and
+language servers included) before launching it again with the proxy.
+
+Linux packages: a `.AppImage` is saved by its real file path (the `APPIMAGE`
+variable) instead of the ephemeral `/tmp/.mount_*` path. Flatpak and Snap apps
+are saved by their sandbox id/name and launched with `flatpak run` / `snap run`,
+because their inner executable is not runnable from the host. A running-apps
+pick fills the kind automatically; typing a path by hand always means an
+executable. If auto-detection misses an Electron build (common for AppImages),
+the «Force Chromium proxy flag» checkbox passes `--proxy-server` explicitly.
+
+Limits: this is launch-time configuration. Helper processes an app starts on
+its own (Node language servers, updater daemons) inherit the environment
+variables but not the Chromium flag. Transparent per-process capture of
+arbitrary processes needs a signed TUN/WFP driver with admin rights — out of
+scope for this release and not promised in the UI.

@@ -1031,29 +1031,53 @@ fn expand_env_vars(input: &str) -> String {
 /// `HTTP_PROXY`; their network stack only honours Chromium's own
 /// `--proxy-server` switch. Detecting them lets `launch_app` add that switch
 /// without asking the user technical questions.
+/// Executable stems that are always a Chromium/Electron runtime.
+const CHROMIUM_STEMS: &[&str] = &[
+    "chrome",
+    "chromium",
+    "google-chrome",
+    "google-chrome-stable",
+    "msedge",
+    "electron",
+    "code",
+    "code-insiders",
+    "codium",
+    "cursor",
+    "antigravity",
+    "brave",
+    "vivaldi",
+    "opera",
+];
+
+/// Substrings that identify a Chromium/Electron app even when the executable
+/// name is not an exact match (AppImage names, Flatpak ids, Snap names).
+const CHROMIUM_HINTS: &[&str] = &[
+    "chrome",
+    "chromium",
+    "electron",
+    "antigravity",
+    "cursor",
+    "vivaldi",
+    "brave-browser",
+];
+
+fn is_chromium_hint(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    if CHROMIUM_STEMS.contains(&text.as_str()) || text.ends_with(".code") {
+        return true;
+    }
+    CHROMIUM_HINTS.iter().any(|needle| text.contains(needle))
+}
+
 fn is_chromium_app(program: &std::path::Path) -> bool {
     let stem = program
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    const STEMS: &[&str] = &[
-        "chrome",
-        "chromium",
-        "google-chrome",
-        "google-chrome-stable",
-        "msedge",
-        "electron",
-        "code",
-        "code-insiders",
-        "codium",
-        "cursor",
-        "antigravity",
-        "brave",
-        "vivaldi",
-        "opera",
-    ];
-    if STEMS.contains(&stem.as_str()) || stem.contains("electron") || stem.contains("antigravity") {
+    const STEMS: &[&str] = CHROMIUM_STEMS;
+    const HINTS: &[&str] = &["electron", "antigravity"];
+    if STEMS.contains(&stem.as_str()) || HINTS.iter().any(|hint| stem.contains(hint)) {
         return true;
     }
 
@@ -1077,17 +1101,73 @@ fn is_chromium_app(program: &std::path::Path) -> bool {
     false
 }
 
+/// `Some` on a saved entry is an explicit user decision; otherwise fall back to
+/// inspecting the executable, or to a name hint for sandboxed apps whose inner
+/// executable is not visible from the host.
+fn is_chromium_target(entry: &config::PerAppEntry) -> bool {
+    if let Some(forced) = entry.chromium {
+        return forced;
+    }
+    match entry.kind {
+        config::PerAppKind::Path => is_chromium_app(std::path::Path::new(&entry.path)),
+        config::PerAppKind::Flatpak | config::PerAppKind::Snap => is_chromium_hint(&entry.path),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn chromium_hint_flag(text: &str) -> Option<bool> {
+    if is_chromium_hint(text) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Program and arguments used to start a saved app. Flatpak/Snap apps are
+/// started through their CLI because their real executable lives inside a
+/// mount namespace the host cannot exec directly.
+fn launch_command(entry: &config::PerAppEntry) -> Result<(std::path::PathBuf, Vec<String>), String> {
+    match entry.kind {
+        config::PerAppKind::Path => {
+            let program = std::path::PathBuf::from(&entry.path);
+            if !program.is_absolute() || !program.is_file() {
+                return Err("مسیر برنامه معتبر نیست".into());
+            }
+            Ok((program, Vec::new()))
+        }
+        config::PerAppKind::Flatpak => {
+            if entry.path.trim().is_empty() {
+                return Err("شناسهٔ برنامهٔ Flatpak معتبر نیست".into());
+            }
+            Ok((
+                std::path::PathBuf::from("flatpak"),
+                vec!["run".to_string(), entry.path.clone()],
+            ))
+        }
+        config::PerAppKind::Snap => {
+            if entry.path.trim().is_empty() {
+                return Err("نام برنامهٔ Snap معتبر نیست".into());
+            }
+            Ok((
+                std::path::PathBuf::from("snap"),
+                vec!["run".to_string(), entry.path.clone()],
+            ))
+        }
+    }
+}
+
 /// Spawn `program` with this connection's proxy settings pre-configured.
-/// Returns `(pid, chromium_flags_added)`.
+/// `chromium` decides whether Chromium's `--proxy-server` flag is prepended.
 fn spawn_proxied(
     program: &std::path::Path,
     args: &[String],
+    chromium: bool,
     http_port: u16,
     socks_port: u16,
-) -> Result<(u32, bool), String> {
+) -> Result<u32, String> {
     let http_proxy = format!("http://127.0.0.1:{http_port}");
     let socks_proxy = format!("socks5h://127.0.0.1:{socks_port}");
-    let chromium = is_chromium_app(program);
+    let no_proxy = "localhost,127.0.0.1,::1";
 
     let mut command = std::process::Command::new(program);
     if chromium {
@@ -1100,7 +1180,12 @@ fn spawn_proxied(
         .env("HTTP_PROXY", &http_proxy)
         .env("HTTPS_PROXY", &http_proxy)
         .env("ALL_PROXY", &socks_proxy)
-        .env("NO_PROXY", "localhost,127.0.0.1,::1");
+        .env("NO_PROXY", no_proxy)
+        // Many CLI tools and Go/Node clients only read the lowercase names.
+        .env("http_proxy", &http_proxy)
+        .env("https_proxy", &http_proxy)
+        .env("all_proxy", &socks_proxy)
+        .env("no_proxy", no_proxy);
 
     #[cfg(windows)]
     {
@@ -1112,7 +1197,7 @@ fn spawn_proxied(
     let child = command
         .spawn()
         .map_err(|e| format!("اجرای برنامه ممکن نشد: {e}"))?;
-    Ok((child.id(), chromium))
+    Ok(child.id())
 }
 
 /// Start an application with the local proxy pre-configured. This is the
@@ -1141,9 +1226,11 @@ pub async fn launch_app(
         return Err("مسیر برنامه معتبر نیست".into());
     }
 
-    let (pid, chromium) = spawn_proxied(
+    let chromium = is_chromium_app(&program);
+    let pid = spawn_proxied(
         &program,
         args.as_deref().unwrap_or(&[]),
+        chromium,
         http_port,
         socks_port,
     )?;
@@ -1165,34 +1252,81 @@ pub async fn list_per_app(
     Ok(config.get().per_app_apps.clone())
 }
 
-/// Add (or rename, when the same path already exists) a saved app.
+fn valid_sandbox_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Add (or rename, when the same app already exists) a saved app.
 #[tauri::command]
 pub async fn add_per_app(
     state: tauri::State<'_, std::sync::Arc<AppState>>,
     name: String,
     path: String,
+    kind: Option<String>,
+    chromium: Option<bool>,
 ) -> Result<config::PerAppEntry, String> {
-    let expanded = expand_env_vars(path.trim());
-    let program = std::path::PathBuf::from(&expanded);
-    if !program.is_absolute() || !program.is_file() {
-        return Err("مسیر برنامه معتبر نیست".into());
-    }
+    let kind = match kind.as_deref().unwrap_or("path") {
+        "flatpak" => config::PerAppKind::Flatpak,
+        "snap" => config::PerAppKind::Snap,
+        _ => config::PerAppKind::Path,
+    };
+
+    let raw = path.trim();
+    let (path, default_name) = match kind {
+        config::PerAppKind::Path => {
+            let expanded = expand_env_vars(raw);
+            let program = std::path::PathBuf::from(&expanded);
+            if !program.is_absolute() || !program.is_file() {
+                return Err("مسیر برنامه معتبر نیست".into());
+            }
+            let default_name = program
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("App")
+                .to_string();
+            (expanded, default_name)
+        }
+        config::PerAppKind::Flatpak => {
+            if !valid_sandbox_id(raw) {
+                return Err("شناسهٔ برنامهٔ Flatpak معتبر نیست".into());
+            }
+            let default_name = raw
+                .rsplit('.')
+                .next()
+                .filter(|part| !part.is_empty())
+                .unwrap_or(raw)
+                .to_string();
+            (raw.to_string(), default_name)
+        }
+        config::PerAppKind::Snap => {
+            if !valid_sandbox_id(raw) {
+                return Err("نام برنامهٔ Snap معتبر نیست".into());
+            }
+            (raw.to_string(), raw.to_string())
+        }
+    };
 
     let name = name.trim();
     let name = if name.is_empty() {
-        program
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("App")
-            .to_string()
+        default_name
     } else {
         name.to_string()
     };
 
     let mut store = state.config.write().await;
     let apps = &mut store.get_mut().per_app_apps;
-    if let Some(existing) = apps.iter_mut().find(|entry| entry.path == expanded) {
+    if let Some(existing) = apps
+        .iter_mut()
+        .find(|entry| entry.path == path && entry.kind == kind)
+    {
         existing.name = name;
+        if chromium.is_some() {
+            existing.chromium = chromium;
+        }
         let updated = existing.clone();
         store.save().map_err(|e| e.to_string())?;
         return Ok(updated);
@@ -1201,7 +1335,9 @@ pub async fn add_per_app(
     let entry = config::PerAppEntry {
         id: uuid::Uuid::new_v4().to_string(),
         name,
-        path: expanded,
+        path,
+        kind,
+        chromium,
     };
     apps.push(entry.clone());
     store.save().map_err(|e| e.to_string())?;
@@ -1219,10 +1355,15 @@ pub async fn remove_per_app(
     Ok(serde_json::json!({ "success": true }))
 }
 
+/// Launch a saved app. When the app is already running, a plain launch is a
+/// silent no-op (Electron only focuses the existing window and the new proxy
+/// flags are ignored), so the frontend gets `APP_RUNNING:<name>` and can ask
+/// the user before calling again with `restart: true`.
 #[tauri::command]
 pub async fn launch_per_app(
     state: tauri::State<'_, std::sync::Arc<AppState>>,
     id: String,
+    restart: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let (enabled, http_port, socks_port, entry) = {
         let config = state.config.read().await;
@@ -1239,17 +1380,23 @@ pub async fn launch_per_app(
         return Err("اول اتصال را روشن کنید".into());
     }
 
-    let program = std::path::PathBuf::from(&entry.path);
-    if !program.is_absolute() || !program.is_file() {
-        return Err("مسیر برنامه معتبر نیست".into());
+    let (program, args) = launch_command(&entry)?;
+
+    if !running_pids_for(&entry).is_empty() {
+        if !restart.unwrap_or(false) {
+            return Err(format!("APP_RUNNING:{}", entry.name));
+        }
+        stop_entry(&entry)?;
     }
 
-    let (pid, chromium) = spawn_proxied(&program, &[], http_port, socks_port)?;
+    let chromium = is_chromium_target(&entry);
+    let pid = spawn_proxied(&program, &args, chromium, http_port, socks_port)?;
     Ok(serde_json::json!({
         "success": true,
         "pid": pid,
         "name": entry.name,
         "chromium": chromium,
+        "restarted": restart.unwrap_or(false),
         "httpProxy": format!("http://127.0.0.1:{}", http_port),
         "socksProxy": format!("socks5h://127.0.0.1:{}", socks_port),
     }))
@@ -1260,22 +1407,325 @@ pub async fn launch_per_app(
 pub struct RunningApp {
     pub name: String,
     pub path: String,
+    pub kind: config::PerAppKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chromium: Option<bool>,
 }
 
 fn sort_running_apps(apps: Vec<RunningApp>) -> Vec<RunningApp> {
     let mut apps = apps;
-    // Dedupe by path first (several processes share one executable), then
+    // Dedupe first (several processes share one executable/app id), then
     // present a stable name-sorted list.
     apps.sort_by(|a, b| a.path.cmp(&b.path));
-    apps.dedup_by(|a, b| a.path == b.path);
+    apps.dedup_by(|a, b| a.path == b.path && a.kind == b.kind);
     apps.sort_by_key(|app| app.name.to_ascii_lowercase());
     apps
+}
+
+/// PIDs currently running a saved app. Detects the single-instance trap:
+/// launching an already-running Electron app only focuses the old window and
+/// silently ignores the new proxy flags.
+#[cfg(target_os = "linux")]
+fn running_pids_for(entry: &config::PerAppEntry) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    for process in dir.flatten() {
+        let file_name = process.file_name();
+        let file_name = file_name.to_string_lossy();
+        if !file_name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = file_name.parse::<u32>() else {
+            continue;
+        };
+        let base = process.path();
+        let matches = match entry.kind {
+            config::PerAppKind::Path => {
+                let exe_matches = std::fs::read_link(base.join("exe"))
+                    .map(|exe| exe.to_string_lossy() == entry.path)
+                    .unwrap_or(false);
+                // AppImages execute from a temporary mount, so match the file
+                // the user launched instead of the mounted inner executable.
+                exe_matches
+                    || proc_env_value(&base, b"APPIMAGE").as_deref() == Some(entry.path.as_str())
+            }
+            config::PerAppKind::Flatpak => {
+                proc_env_value(&base, b"FLATPAK_ID").as_deref() == Some(entry.path.as_str())
+            }
+            config::PerAppKind::Snap => {
+                let instance = proc_env_value(&base, b"SNAP_INSTANCE_NAME");
+                let snap = proc_env_value(&base, b"SNAP_NAME");
+                instance.as_deref() == Some(entry.path.as_str())
+                    || snap.as_deref() == Some(entry.path.as_str())
+            }
+        };
+        if matches {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+#[cfg(target_os = "linux")]
+fn proc_env_value(proc_dir: &std::path::Path, key: &[u8]) -> Option<String> {
+    let data = std::fs::read(proc_dir.join("environ")).ok()?;
+    for item in data.split(|byte| *byte == 0) {
+        if let Some(rest) = item.strip_prefix(key) {
+            if rest.first() == Some(&b'=') {
+                return Some(String::from_utf8_lossy(&rest[1..]).to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn running_pids_for(entry: &config::PerAppEntry) -> Vec<u32> {
+    use std::collections::HashSet;
+    if entry.kind != config::PerAppKind::Path {
+        return Vec::new();
+    }
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,comm="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    let mut seen = HashSet::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let line = line.trim();
+        let Some((pid, path)) = line.split_once(' ') else {
+            continue;
+        };
+        let Ok(pid) = pid.trim().parse::<u32>() else {
+            continue;
+        };
+        if path.trim() == entry.path && seen.insert(pid) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+#[cfg(windows)]
+fn running_pids_for(entry: &config::PerAppEntry) -> Vec<u32> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if entry.kind != config::PerAppKind::Path {
+        return Vec::new();
+    }
+    // PowerShell string literals escape a single quote by doubling it.
+    let escaped = entry.path.replace('\'', "''");
+    let script = format!(
+        "Get-Process | Where-Object {{ $_.Path -eq '{}' }} | ForEach-Object {{ $_.Id }}",
+        escaped
+    );
+    let Ok(output) = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script.as_str()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn running_pids_for(_entry: &config::PerAppEntry) -> Vec<u32> {
+    Vec::new()
+}
+
+/// The given PIDs plus their descendants (leaves first). Electron's helper
+/// processes and language servers do not share the app's executable name, so
+/// matching the executable alone would leave them behind.
+#[cfg(target_os = "linux")]
+fn with_descendants(pids: Vec<u32>) -> Vec<u32> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    if let Ok(dir) = std::fs::read_dir("/proc") {
+        for process in dir.flatten() {
+            let file_name = process.file_name();
+            let file_name = file_name.to_string_lossy();
+            if !file_name.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(pid) = file_name.parse::<u32>() else {
+                continue;
+            };
+            let Ok(status) = std::fs::read_to_string(process.path().join("status")) else {
+                continue;
+            };
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("PPid:") {
+                    if let Ok(ppid) = rest.trim().parse::<u32>() {
+                        children.entry(ppid).or_default().push(pid);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut queue: VecDeque<u32> = pids.into_iter().collect();
+    while let Some(pid) = queue.pop_front() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        out.push(pid);
+        if let Some(kids) = children.get(&pid) {
+            for kid in kids {
+                if !seen.contains(kid) {
+                    queue.push_back(*kid);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn with_descendants(pids: Vec<u32>) -> Vec<u32> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid="])
+        .output()
+    else {
+        return pids;
+    };
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid), Some(ppid)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else {
+            continue;
+        };
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut queue: VecDeque<u32> = pids.into_iter().collect();
+    while let Some(pid) = queue.pop_front() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        out.push(pid);
+        if let Some(kids) = children.get(&pid) {
+            for kid in kids {
+                if !seen.contains(kid) {
+                    queue.push_back(*kid);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn with_descendants(pids: Vec<u32>) -> Vec<u32> {
+    pids
+}
+
+#[cfg(unix)]
+fn terminate(pids: &[u32], force: bool) {
+    if pids.is_empty() {
+        return;
+    }
+    let signal = if force { "-KILL" } else { "-TERM" };
+    let mut command = std::process::Command::new("kill");
+    command.arg(signal);
+    for pid in pids {
+        command.arg(pid.to_string());
+    }
+    let _ = command.status();
+}
+
+#[cfg(windows)]
+fn terminate(pids: &[u32], _force: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    for pid in pids {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminate(_pids: &[u32], _force: bool) {}
+
+/// Close every process belonging to a saved app and wait for it to exit.
+#[cfg(windows)]
+fn stop_entry(entry: &config::PerAppEntry) -> Result<(), String> {
+    let pids = running_pids_for(entry);
+    if pids.is_empty() {
+        return Ok(());
+    }
+    // `taskkill /F /T` terminates the whole tree synchronously; a graceful
+    // close is unreliable for Electron's multi-process apps. One probe after
+    // it is enough (each probe spawns PowerShell).
+    terminate(&pids, true);
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    if running_pids_for(entry).is_empty() {
+        Ok(())
+    } else {
+        Err("بستن برنامه ممکن نشد".into())
+    }
+}
+
+#[cfg(not(windows))]
+fn stop_entry(entry: &config::PerAppEntry) -> Result<(), String> {
+    let pids = running_pids_for(entry);
+    if pids.is_empty() {
+        return Ok(());
+    }
+
+    #[cfg(target_os = "linux")]
+    if entry.kind == config::PerAppKind::Flatpak {
+        // Lets Flatpak tear down its sandbox helpers in the right order.
+        let _ = std::process::Command::new("flatpak")
+            .args(["kill", entry.path.as_str()])
+            .status();
+    }
+
+    let mut tree = with_descendants(pids);
+    tree.reverse();
+    terminate(&tree, false);
+    for _ in 0..20 {
+        if running_pids_for(entry).is_empty() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    let remaining = running_pids_for(entry);
+    if !remaining.is_empty() {
+        let mut tree = with_descendants(remaining);
+        tree.reverse();
+        terminate(&tree, true);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+
+    if running_pids_for(entry).is_empty() {
+        Ok(())
+    } else {
+        Err("بستن برنامه ممکن نشد".into())
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn collect_running_apps() -> Result<Vec<RunningApp>, String> {
     use std::collections::HashMap;
-    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut seen: HashMap<(config::PerAppKind, String), RunningApp> = HashMap::new();
     let dir = std::fs::read_dir("/proc").map_err(|e| e.to_string())?;
     for entry in dir.flatten() {
         let file_name = entry.file_name();
@@ -1283,25 +1733,80 @@ fn collect_running_apps() -> Result<Vec<RunningApp>, String> {
         if !file_name.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
-        let Ok(exe) = std::fs::read_link(entry.path().join("exe")) else {
-            continue;
+        let base = entry.path();
+        let exe = std::fs::read_link(base.join("exe")).ok();
+        let env = std::fs::read(base.join("environ")).ok();
+        let env_value = |key: &[u8]| -> Option<String> {
+            let data = env.as_ref()?;
+            for item in data.split(|byte| *byte == 0) {
+                if let Some(rest) = item.strip_prefix(key) {
+                    if rest.first() == Some(&b'=') {
+                        return Some(String::from_utf8_lossy(&rest[1..]).to_string());
+                    }
+                }
+            }
+            None
         };
-        let path = exe.to_string_lossy().to_string();
-        if !path.starts_with('/') || path.contains(" (deleted)") {
+
+        // Flatpak/Snap apps run in a sandbox whose inner executable the host
+        // cannot launch; keep the sandbox id/name as the target instead.
+        if let Some(id) = env_value(b"FLATPAK_ID") {
+            let name = id.rsplit('.').next().unwrap_or(&id).to_string();
+            let chromium = chromium_hint_flag(&id);
+            seen.entry((config::PerAppKind::Flatpak, id.clone()))
+                .or_insert(RunningApp {
+                    name,
+                    path: id,
+                    kind: config::PerAppKind::Flatpak,
+                    chromium,
+                });
             continue;
         }
-        let name = exe
-            .file_name()
+        if let Some(snap) = env_value(b"SNAP_INSTANCE_NAME").or_else(|| env_value(b"SNAP_NAME")) {
+            let chromium = chromium_hint_flag(&snap);
+            seen.entry((config::PerAppKind::Snap, snap.clone()))
+                .or_insert(RunningApp {
+                    name: snap.clone(),
+                    path: snap,
+                    kind: config::PerAppKind::Snap,
+                    chromium,
+                });
+            continue;
+        }
+
+        let Some(exe) = exe else {
+            continue;
+        };
+        let exe_path = exe.to_string_lossy().to_string();
+        if !exe_path.starts_with('/') || exe_path.contains(" (deleted)") {
+            continue;
+        }
+
+        // An AppImage runs from a temporary mount; `APPIMAGE` points at the
+        // file the user actually launched, which is the durable path to save.
+        let appimage = env_value(b"APPIMAGE").filter(|path| path.starts_with('/'));
+        let path = appimage.clone().unwrap_or_else(|| exe_path.clone());
+        let name = std::path::Path::new(&path)
+            .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(&path)
             .to_string();
-        seen.entry(path).or_insert(name);
+        let chromium = if appimage.is_some() {
+            chromium_hint_flag(&name)
+        } else if is_chromium_app(&exe) {
+            Some(true)
+        } else {
+            None
+        };
+        seen.entry((config::PerAppKind::Path, path.clone()))
+            .or_insert(RunningApp {
+                name,
+                path,
+                kind: config::PerAppKind::Path,
+                chromium,
+            });
     }
-    Ok(sort_running_apps(
-        seen.into_iter()
-            .map(|(path, name)| RunningApp { name, path })
-            .collect(),
-    ))
+    Ok(sort_running_apps(seen.into_values().collect()))
 }
 
 #[cfg(target_os = "macos")]
@@ -1311,7 +1816,7 @@ fn collect_running_apps() -> Result<Vec<RunningApp>, String> {
         .args(["-axo", "comm="])
         .output()
         .map_err(|e| e.to_string())?;
-    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut seen: HashMap<String, RunningApp> = HashMap::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let path = line.trim();
         if !path.starts_with('/') {
@@ -1322,13 +1827,19 @@ fn collect_running_apps() -> Result<Vec<RunningApp>, String> {
             .and_then(|s| s.to_str())
             .unwrap_or(path)
             .to_string();
-        seen.entry(path.to_string()).or_insert(name);
+        let chromium = if is_chromium_app(std::path::Path::new(path)) {
+            Some(true)
+        } else {
+            None
+        };
+        seen.entry(path.to_string()).or_insert(RunningApp {
+            name,
+            path: path.to_string(),
+            kind: config::PerAppKind::Path,
+            chromium,
+        });
     }
-    Ok(sort_running_apps(
-        seen.into_iter()
-            .map(|(path, name)| RunningApp { name, path })
-            .collect(),
-    ))
+    Ok(sort_running_apps(seen.into_values().collect()))
 }
 
 #[cfg(windows)]
@@ -1369,7 +1880,17 @@ fn collect_running_apps() -> Result<Vec<RunningApp>, String> {
                         .unwrap_or(&path)
                         .to_string()
                 });
-            Some(RunningApp { name, path })
+            let chromium = if is_chromium_app(std::path::Path::new(&path)) {
+                Some(true)
+            } else {
+                None
+            };
+            Some(RunningApp {
+                name,
+                path,
+                kind: config::PerAppKind::Path,
+                chromium,
+            })
         })
         .collect();
     Ok(sort_running_apps(apps))
@@ -1827,5 +2348,64 @@ mod expand_tests {
         assert!(out.len() > 5);
         let out2 = super::expand_env_vars("$PATH");
         assert_ne!(out2, "$PATH");
+    }
+
+    #[test]
+    fn flatpak_electron_ids_get_chromium_flags() {
+        let entry = crate::config::PerAppEntry {
+            id: "x".into(),
+            name: "Code".into(),
+            path: "com.visualstudio.code".into(),
+            kind: crate::config::PerAppKind::Flatpak,
+            chromium: None,
+        };
+        assert!(super::is_chromium_target(&entry));
+
+        // An explicit choice always wins over detection.
+        let forced = crate::config::PerAppEntry {
+            chromium: Some(false),
+            ..entry
+        };
+        assert!(!super::is_chromium_target(&forced));
+    }
+
+    #[test]
+    fn rejects_unsafe_sandbox_ids() {
+        assert!(super::valid_sandbox_id("com.visualstudio.code"));
+        assert!(super::valid_sandbox_id("code"));
+        assert!(!super::valid_sandbox_id("code; rm -rf /"));
+        assert!(!super::valid_sandbox_id(""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detects_and_stops_a_running_executable() {
+        // Copy a harmless binary to a unique name so the test can only ever
+        // match its own process, never another `sleep` on the machine.
+        let dir = std::env::temp_dir().join(format!("hb-perapp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("haiobypass-test-sleeper");
+        std::fs::copy("/usr/bin/sleep", &bin)
+            .or_else(|_| std::fs::copy("/bin/sleep", &bin))
+            .unwrap();
+
+        let mut child = std::process::Command::new(&bin).arg("30").spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        let entry = crate::config::PerAppEntry {
+            id: "t".into(),
+            name: "sleeper".into(),
+            path: bin.to_string_lossy().to_string(),
+            kind: crate::config::PerAppKind::Path,
+            chromium: None,
+        };
+        let pids = super::running_pids_for(&entry);
+        assert!(pids.contains(&child.id()), "pids={pids:?}");
+
+        super::stop_entry(&entry).unwrap();
+        let _ = child.wait();
+        assert!(super::running_pids_for(&entry).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

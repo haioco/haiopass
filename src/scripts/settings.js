@@ -12,6 +12,7 @@ const perAppList = document.getElementById('perAppList');
 const perAppEmpty = document.getElementById('perAppEmpty');
 const perAppPath = document.getElementById('perAppPath');
 const perAppName = document.getElementById('perAppName');
+const perAppChromium = document.getElementById('perAppChromium');
 const perAppBrowse = document.getElementById('perAppBrowse');
 const perAppAdd = document.getElementById('perAppAdd');
 const perAppRunningToggle = document.getElementById('perAppRunningToggle');
@@ -179,7 +180,13 @@ const LAUNCH_PRESETS = navigator.userAgent.includes('Windows')
       ];
 
 let runningApps = [];
-let runningAppsLoaded = false;
+// 'path' | 'flatpak' | 'snap' — set when an app is picked from the running
+// list, because a sandboxed app is launched through its sandbox CLI.
+let pendingKind = 'path';
+
+function setPendingKind(kind) {
+  pendingKind = kind || 'path';
+}
 
 function setLaunchStatus(message) {
   if (launchStatus) launchStatus.textContent = message || '';
@@ -196,6 +203,8 @@ function renderLaunchPresets() {
     chip.addEventListener('click', () => {
       if (perAppPath) perAppPath.value = path;
       if (perAppName && !perAppName.value.trim()) perAppName.value = label;
+      setPendingKind('path');
+      if (perAppChromium) perAppChromium.checked = false;
     });
     launchPresets.appendChild(chip);
   }
@@ -225,19 +234,37 @@ function perAppRow(app) {
   const actions = document.createElement('div');
   actions.className = 'per-app-actions';
 
+  const launchLabel = text.perAppLaunch || text.launchRun || 'Launch';
   const launch = document.createElement('button');
   launch.type = 'button';
   launch.className = 'btn primary sm';
-  launch.textContent = text.perAppLaunch || text.launchRun || 'Launch';
+  launch.textContent = launchLabel;
+  // Second click after APP_RUNNING: close the running instance and start it
+  // again so it picks up the proxy. Avoids window.confirm(), which some
+  // webviews do not implement.
+  let restartArmed = false;
   launch.addEventListener('click', async () => {
     launch.disabled = true;
     setLaunchStatus('');
     try {
-      const result = await invoke('launch_per_app', { id: app.id });
+      const result = await invoke('launch_per_app', {
+        id: app.id,
+        restart: restartArmed,
+      });
+      restartArmed = false;
+      launch.textContent = launchLabel;
       const note = result && result.chromium ? ` ${text.perAppChromiumNote}` : '';
       setLaunchStatus(`${text.perAppLaunchOk}: ${app.name}.${note}`);
     } catch (error) {
-      setLaunchStatus(`${text.launchFailed}: ${error}`);
+      if (String(error).includes('APP_RUNNING')) {
+        restartArmed = true;
+        launch.textContent = text.perAppRestartAction || 'Close & relaunch';
+        setLaunchStatus(
+          (text.perAppRestartConfirm || '{name} is running.').replace('{name}', app.name)
+        );
+      } else {
+        setLaunchStatus(`${text.launchFailed}: ${error}`);
+      }
     } finally {
       launch.disabled = false;
     }
@@ -287,9 +314,13 @@ async function addCurrentApp() {
     const entry = await invoke('add_per_app', {
       name: perAppName?.value || '',
       path,
+      kind: pendingKind,
+      chromium: perAppChromium?.checked ? true : null,
     });
     if (perAppPath) perAppPath.value = '';
     if (perAppName) perAppName.value = '';
+    setPendingKind('path');
+    if (perAppChromium) perAppChromium.checked = false;
     await refreshPerAppList();
     setLaunchStatus(`${t().perAppAdded}: ${entry.name}`);
   } catch (error) {
@@ -305,6 +336,11 @@ perAppAdd?.addEventListener('click', addCurrentApp);
     if (event.key === 'Enter') addCurrentApp();
   });
 });
+// Typing a path by hand always means an executable, not a sandbox id.
+perAppPath?.addEventListener('input', () => {
+  setPendingKind('path');
+  if (perAppChromium) perAppChromium.checked = false;
+});
 
 perAppBrowse?.addEventListener('click', async () => {
   perAppBrowse.disabled = true;
@@ -312,9 +348,11 @@ perAppBrowse?.addEventListener('click', async () => {
     const path = await invoke('pick_app_path');
     if (path) {
       if (perAppPath) perAppPath.value = path;
+      setPendingKind('path');
+      if (perAppChromium) perAppChromium.checked = false;
       if (perAppName && !perAppName.value.trim()) {
         const base = path.split(/[\\/]/).pop() || '';
-        perAppName.value = base.replace(/\.(exe|app|sh|bin)$/i, '');
+        perAppName.value = base.replace(/\.(exe|app|sh|bin|AppImage)$/i, '');
       }
     }
   } catch (error) {
@@ -348,7 +386,8 @@ function renderRunningApps(filter) {
 
     const name = document.createElement('span');
     name.className = 'per-app-run-name';
-    name.textContent = app.name;
+    name.textContent =
+      app.kind && app.kind !== 'path' ? `${app.name} (${app.kind})` : app.name;
 
     const path = document.createElement('span');
     path.className = 'per-app-run-path';
@@ -359,6 +398,8 @@ function renderRunningApps(filter) {
     row.addEventListener('click', () => {
       if (perAppPath) perAppPath.value = app.path;
       if (perAppName && !perAppName.value.trim()) perAppName.value = app.name;
+      setPendingKind(app.kind || 'path');
+      if (perAppChromium) perAppChromium.checked = app.chromium === true;
       perAppRunning?.classList.add('hidden');
       setLaunchStatus('');
     });
@@ -372,16 +413,14 @@ perAppRunningToggle?.addEventListener('click', async () => {
   perAppRunning.classList.toggle('hidden', !opening);
   if (!opening) return;
 
-  if (!runningAppsLoaded) {
-    perAppRunningToggle.disabled = true;
-    try {
-      runningApps = await invoke('list_running_apps');
-      runningAppsLoaded = true;
-    } catch (error) {
-      setLaunchStatus(`${t().launchFailed}: ${error}`);
-    } finally {
-      perAppRunningToggle.disabled = false;
-    }
+  perAppRunningToggle.disabled = true;
+  try {
+    // Always refresh: apps are started and closed while this window is open.
+    runningApps = await invoke('list_running_apps');
+  } catch (error) {
+    setLaunchStatus(`${t().launchFailed}: ${error}`);
+  } finally {
+    perAppRunningToggle.disabled = false;
   }
   renderRunningApps(perAppRunningSearch?.value || '');
 });

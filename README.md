@@ -33,7 +33,8 @@ second user or team seat.
 - **Quota on the home screen** — used/total, percent, days left, renew button for the logged-in
   account.
 - **Per-app routing** — save the apps you use through the tunnel and launch each with one click;
-  Chromium/Electron apps get their proxy flags automatically, no driver required.
+  Chromium/Electron apps get their proxy flags automatically and a running instance can be closed
+  and relaunched, no driver required. Linux AppImage, Flatpak and Snap apps are supported.
 - **Gaming mode** — more UDP associations and a 15-minute idle timeout for game traffic.
 - **iPhone setup** — QR code of the existing single link for Streisand / Shadowrocket / Happ.
 - **One-click diagnostics** — ports, probe state, domain list and logs, with the password never

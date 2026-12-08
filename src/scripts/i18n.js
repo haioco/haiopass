@@ -132,12 +132,16 @@ export const translations = {
     perAppAddFailed: 'افزودن برنامه ممکن نشد',
     perAppLaunchOk: 'برنامه با پروکسی اجرا شد',
     perAppLimitation:
-      'برنامه‌هایی که از قبل اجرا شده‌اند و سرویس‌های پس‌زمینهٔ آن‌ها ممکن است همچنان پروکسی را دور بزنند. مسیریابی کامل هر فرایند در به‌روزرسانی آینده ارائه می‌شود.',
+      'اگر برنامه‌ای از قبل باز باشد، هنگام اجرا امکان بستن و اجرای مجدد آن را می‌دهیم. برخی سرویس‌های پس‌زمینهٔ خود برنامه ممکن است تنظیمات جداگانه داشته باشند؛ مسیریابی کامل هر فرایند در به‌روزرسانی آینده ارائه می‌شود.',
     perAppNamePlaceholder: 'نام (اختیاری)',
     perAppPathPlaceholder: 'مسیر فایل اجرایی برنامه',
     perAppRunningEmpty: 'برنامه‌ای پیدا نشد',
     perAppRunningSearch: 'جستجوی برنامه‌های در حال اجرا',
     perAppChromiumNote: 'تنظیمات پروکسی Chromium نیز اعمال شد.',
+    perAppChromiumForce: 'اعمال پرچم پروکسی Chromium (برنامه‌های Electron)',
+    perAppRestartConfirm:
+      '«{name}» از قبل باز است و اجرای دوباره فقط پنجرهٔ قبلی را نشان می‌دهد. برای اعمال پروکسی باید بسته و دوباره اجرا شود؛ دوباره روی دکمه بزنید.',
+    perAppRestartAction: 'بستن و اجرای مجدد',
 
     engineSection: 'موتور ابری',
     setupDesc: 'برای عبور ترافیک، موتور ابری باید روی سیستم اجرا شود. برای نصب و شروع کلیک کنید.',
@@ -550,12 +554,16 @@ export const translations = {
     perAppAddFailed: 'Could not add the app',
     perAppLaunchOk: 'App launched with the proxy',
     perAppLimitation:
-      'Apps that are already running, and their background helpers, may still bypass the proxy. Full per-process capture is planned for a future update.',
+      'If an app is already running, the launcher offers to close and relaunch it. Some of the app’s own background services may still use separate settings; full per-process capture is planned for a future update.',
     perAppNamePlaceholder: 'Name (optional)',
     perAppPathPlaceholder: 'Path to the app executable',
     perAppRunningEmpty: 'No matching apps',
     perAppRunningSearch: 'Search running apps',
     perAppChromiumNote: 'Chromium proxy settings were applied too.',
+    perAppChromiumForce: 'Force Chromium proxy flag (Electron apps)',
+    perAppRestartConfirm:
+      '“{name}” is already running, so launching it again would only focus the existing window without the proxy. It must be closed and relaunched to apply the proxy — click the button again.',
+    perAppRestartAction: 'Close & relaunch',
 
     engineSection: 'Cloud engine',
     setupDesc: 'The proxy needs the cloud engine running locally. Click to install and start it.',
