@@ -1027,10 +1027,99 @@ fn expand_env_vars(input: &str) -> String {
     }
     out
 }
+/// Chromium and Electron apps ignore the system proxy *and* mostly ignore
+/// `HTTP_PROXY`; their network stack only honours Chromium's own
+/// `--proxy-server` switch. Detecting them lets `launch_app` add that switch
+/// without asking the user technical questions.
+fn is_chromium_app(program: &std::path::Path) -> bool {
+    let stem = program
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    const STEMS: &[&str] = &[
+        "chrome",
+        "chromium",
+        "google-chrome",
+        "google-chrome-stable",
+        "msedge",
+        "electron",
+        "code",
+        "code-insiders",
+        "codium",
+        "cursor",
+        "antigravity",
+        "brave",
+        "vivaldi",
+        "opera",
+    ];
+    if STEMS.contains(&stem.as_str()) || stem.contains("electron") || stem.contains("antigravity") {
+        return true;
+    }
+
+    // Unpacked Electron apps keep their app bundle next to the executable.
+    if let Some(dir) = program.parent() {
+        if dir.join("resources/app.asar").exists()
+            || dir.join("resources/default_app.asar").exists()
+        {
+            return true;
+        }
+        // macOS: Foo.app/Contents/MacOS/Foo
+        if let Some(contents) = dir.parent() {
+            if contents
+                .join("Frameworks/Electron Framework.framework")
+                .exists()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Spawn `program` with this connection's proxy settings pre-configured.
+/// Returns `(pid, chromium_flags_added)`.
+fn spawn_proxied(
+    program: &std::path::Path,
+    args: &[String],
+    http_port: u16,
+    socks_port: u16,
+) -> Result<(u32, bool), String> {
+    let http_proxy = format!("http://127.0.0.1:{http_port}");
+    let socks_proxy = format!("socks5h://127.0.0.1:{socks_port}");
+    let chromium = is_chromium_app(program);
+
+    let mut command = std::process::Command::new(program);
+    if chromium {
+        command.arg(format!("--proxy-server={http_proxy}"));
+        // Keep localhost/local services direct; Chromium bypasses loopback
+        // implicitly, so no explicit bypass list is needed here.
+    }
+    command.args(args);
+    command
+        .env("HTTP_PROXY", &http_proxy)
+        .env("HTTPS_PROXY", &http_proxy)
+        .env("ALL_PROXY", &socks_proxy)
+        .env("NO_PROXY", "localhost,127.0.0.1,::1");
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS: the app keeps running if HaioBypass closes.
+        command.creation_flags(0x0000_0008);
+    }
+
+    let child = command
+        .spawn()
+        .map_err(|e| format!("اجرای برنامه ممکن نشد: {e}"))?;
+    Ok((child.id(), chromium))
+}
+
 /// Start an application with the local proxy pre-configured. This is the
 /// no-driver answer to per-app routing: the child process inherits proxy
 /// environment variables, so its own HTTP clients use the tunnel while the
-/// rest of the system is untouched.
+/// rest of the system is untouched. Chromium/Electron apps additionally get
+/// `--proxy-server`, which their network stack does honour.
 #[tauri::command]
 pub async fn launch_app(
     state: tauri::State<'_, std::sync::Arc<AppState>>,
@@ -1052,36 +1141,322 @@ pub async fn launch_app(
         return Err("مسیر برنامه معتبر نیست".into());
     }
 
-    let http_proxy = format!("http://127.0.0.1:{}", http_port);
-    let socks_proxy = format!("socks5h://127.0.0.1:{}", socks_port);
-
-    let mut command = std::process::Command::new(&program);
-    if let Some(extra) = args {
-        command.args(extra);
-    }
-    command
-        .env("HTTP_PROXY", &http_proxy)
-        .env("HTTPS_PROXY", &http_proxy)
-        .env("ALL_PROXY", &socks_proxy)
-        .env("NO_PROXY", "localhost,127.0.0.1,::1");
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // DETACHED_PROCESS: the app keeps running if HaioBypass closes.
-        command.creation_flags(0x0000_0008);
-    }
-
-    let child = command
-        .spawn()
-        .map_err(|e| format!("اجرای برنامه ممکن نشد: {e}"))?;
+    let (pid, chromium) = spawn_proxied(
+        &program,
+        args.as_deref().unwrap_or(&[]),
+        http_port,
+        socks_port,
+    )?;
 
     Ok(serde_json::json!({
         "success": true,
-        "pid": child.id(),
-        "httpProxy": http_proxy,
-        "socksProxy": socks_proxy,
+        "pid": pid,
+        "httpProxy": format!("http://127.0.0.1:{}", http_port),
+        "socksProxy": format!("socks5h://127.0.0.1:{}", socks_port),
+        "chromium": chromium,
     }))
+}
+
+#[tauri::command]
+pub async fn list_per_app(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+) -> Result<Vec<config::PerAppEntry>, String> {
+    let config = state.config.read().await;
+    Ok(config.get().per_app_apps.clone())
+}
+
+/// Add (or rename, when the same path already exists) a saved app.
+#[tauri::command]
+pub async fn add_per_app(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+    name: String,
+    path: String,
+) -> Result<config::PerAppEntry, String> {
+    let expanded = expand_env_vars(path.trim());
+    let program = std::path::PathBuf::from(&expanded);
+    if !program.is_absolute() || !program.is_file() {
+        return Err("مسیر برنامه معتبر نیست".into());
+    }
+
+    let name = name.trim();
+    let name = if name.is_empty() {
+        program
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("App")
+            .to_string()
+    } else {
+        name.to_string()
+    };
+
+    let mut store = state.config.write().await;
+    let apps = &mut store.get_mut().per_app_apps;
+    if let Some(existing) = apps.iter_mut().find(|entry| entry.path == expanded) {
+        existing.name = name;
+        let updated = existing.clone();
+        store.save().map_err(|e| e.to_string())?;
+        return Ok(updated);
+    }
+
+    let entry = config::PerAppEntry {
+        id: uuid::Uuid::new_v4().to_string(),
+        name,
+        path: expanded,
+    };
+    apps.push(entry.clone());
+    store.save().map_err(|e| e.to_string())?;
+    Ok(entry)
+}
+
+#[tauri::command]
+pub async fn remove_per_app(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let mut store = state.config.write().await;
+    store.get_mut().per_app_apps.retain(|entry| entry.id != id);
+    store.save().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "success": true }))
+}
+
+#[tauri::command]
+pub async fn launch_per_app(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let (enabled, http_port, socks_port, entry) = {
+        let config = state.config.read().await;
+        let s = config.get();
+        let entry = s
+            .per_app_apps
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned()
+            .ok_or_else(|| "برنامه پیدا نشد".to_string())?;
+        (s.enabled, s.http_proxy_port, s.proxy_port, entry)
+    };
+    if !enabled {
+        return Err("اول اتصال را روشن کنید".into());
+    }
+
+    let program = std::path::PathBuf::from(&entry.path);
+    if !program.is_absolute() || !program.is_file() {
+        return Err("مسیر برنامه معتبر نیست".into());
+    }
+
+    let (pid, chromium) = spawn_proxied(&program, &[], http_port, socks_port)?;
+    Ok(serde_json::json!({
+        "success": true,
+        "pid": pid,
+        "name": entry.name,
+        "chromium": chromium,
+        "httpProxy": format!("http://127.0.0.1:{}", http_port),
+        "socksProxy": format!("socks5h://127.0.0.1:{}", socks_port),
+    }))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningApp {
+    pub name: String,
+    pub path: String,
+}
+
+fn sort_running_apps(apps: Vec<RunningApp>) -> Vec<RunningApp> {
+    let mut apps = apps;
+    // Dedupe by path first (several processes share one executable), then
+    // present a stable name-sorted list.
+    apps.sort_by(|a, b| a.path.cmp(&b.path));
+    apps.dedup_by(|a, b| a.path == b.path);
+    apps.sort_by_key(|app| app.name.to_ascii_lowercase());
+    apps
+}
+
+#[cfg(target_os = "linux")]
+fn collect_running_apps() -> Result<Vec<RunningApp>, String> {
+    use std::collections::HashMap;
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let dir = std::fs::read_dir("/proc").map_err(|e| e.to_string())?;
+    for entry in dir.flatten() {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if !file_name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(exe) = std::fs::read_link(entry.path().join("exe")) else {
+            continue;
+        };
+        let path = exe.to_string_lossy().to_string();
+        if !path.starts_with('/') || path.contains(" (deleted)") {
+            continue;
+        }
+        let name = exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&path)
+            .to_string();
+        seen.entry(path).or_insert(name);
+    }
+    Ok(sort_running_apps(
+        seen.into_iter()
+            .map(|(path, name)| RunningApp { name, path })
+            .collect(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn collect_running_apps() -> Result<Vec<RunningApp>, String> {
+    use std::collections::HashMap;
+    let out = std::process::Command::new("ps")
+        .args(["-axo", "comm="])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let mut seen: HashMap<String, String> = HashMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let path = line.trim();
+        if !path.starts_with('/') {
+            continue;
+        }
+        let name = std::path::Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path)
+            .to_string();
+        seen.entry(path.to_string()).or_insert(name);
+    }
+    Ok(sort_running_apps(
+        seen.into_iter()
+            .map(|(path, name)| RunningApp { name, path })
+            .collect(),
+    ))
+}
+
+#[cfg(windows)]
+fn collect_running_apps() -> Result<Vec<RunningApp>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SCRIPT: &str = "Get-Process | Where-Object { $_.Path } | Select-Object ProcessName, Path | ConvertTo-Json -Compress";
+
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("فهرست برنامه‌های در حال اجرا خوانده نشد: {e}"))?;
+    if !output.status.success() {
+        return Err("فهرست برنامه‌های در حال اجرا خوانده نشد".into());
+    }
+
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or(serde_json::Value::Null);
+    let rows = match value {
+        serde_json::Value::Array(rows) => rows,
+        serde_json::Value::Object(_) => vec![value],
+        _ => Vec::new(),
+    };
+
+    let apps = rows
+        .into_iter()
+        .filter_map(|row| {
+            let path = row.get("Path")?.as_str()?.to_string();
+            let name = row
+                .get("ProcessName")
+                .and_then(|n| n.as_str())
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| {
+                    std::path::Path::new(&path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&path)
+                        .to_string()
+                });
+            Some(RunningApp { name, path })
+        })
+        .collect();
+    Ok(sort_running_apps(apps))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn collect_running_apps() -> Result<Vec<RunningApp>, String> {
+    Ok(Vec::new())
+}
+
+#[tauri::command]
+pub async fn list_running_apps() -> Result<Vec<RunningApp>, String> {
+    tauri::async_runtime::spawn_blocking(collect_running_apps)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(windows)]
+fn open_file_picker() -> Result<Option<String>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SCRIPT: &str = r#"Add-Type -AssemblyName System.Windows.Forms | Out-Null; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'HaioBypass - choose an app'; $d.Filter = 'Applications (*.exe)|*.exe|All files (*.*)|*.*'; $d.CheckFileExists = $true; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }"#;
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", SCRIPT])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("انتخاب فایل ممکن نشد: {e}"))?;
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok(if path.is_empty() { None } else { Some(path) })
+}
+
+#[cfg(target_os = "macos")]
+fn open_file_picker() -> Result<Option<String>, String> {
+    let output = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            r#"POSIX path of (choose file with prompt "Choose an app")"#,
+        ])
+        .output()
+        .map_err(|e| format!("انتخاب فایل ممکن نشد: {e}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok(if path.is_empty() { None } else { Some(path) })
+}
+
+#[cfg(target_os = "linux")]
+fn open_file_picker() -> Result<Option<String>, String> {
+    use std::io::ErrorKind;
+    match std::process::Command::new("zenity")
+        .args(["--file-selection", "--title=Choose an app"])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            return Ok(if path.is_empty() { None } else { Some(path) });
+        }
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("انتخاب فایل ممکن نشد: {err}")),
+    }
+
+    match std::process::Command::new("kdialog")
+        .args(["--getopenfilename", ".", "*"])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            Ok(if path.is_empty() { None } else { Some(path) })
+        }
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("انتخاب فایل ممکن نشد: {err}")),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn open_file_picker() -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+#[tauri::command]
+pub async fn pick_app_path() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(open_file_picker)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1414,6 +1789,32 @@ pub async fn refresh_domains_inner(state: std::sync::Arc<AppState>, app_handle: 
 
 #[cfg(test)]
 mod expand_tests {
+    use super::is_chromium_app;
+    use std::path::Path;
+
+    #[test]
+    fn detects_chromium_and_electron_binaries() {
+        assert!(is_chromium_app(Path::new("/usr/bin/code")));
+        assert!(is_chromium_app(Path::new(
+            r"C:\Users\me\AppData\Local\Programs\Antigravity\Antigravity.exe"
+        )));
+        assert!(is_chromium_app(Path::new("/opt/Cursor/Cursor")));
+        assert!(!is_chromium_app(Path::new("/usr/bin/bash")));
+        assert!(!is_chromium_app(Path::new(
+            r"C:\Windows\System32\notepad.exe"
+        )));
+    }
+
+    #[test]
+    fn detects_electron_bundle_marker() {
+        let dir = std::env::temp_dir().join(format!("haio-electron-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("resources")).unwrap();
+        std::fs::write(dir.join("resources/app.asar"), b"").unwrap();
+        let exe = dir.join("MyApp");
+        assert!(is_chromium_app(&exe));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn leaves_plain_paths_alone() {
         assert_eq!(super::expand_env_vars("/tmp/app"), "/tmp/app");

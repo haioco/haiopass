@@ -580,19 +580,64 @@
           </div>
 
           <div class="settings-group">
-            <span class="group-label" data-i18n="launchSection">Launch an app through the tunnel</span>
+            <span class="group-label" data-i18n="perAppSection">Per-app routing</span>
             <div class="card">
-              <p class="setup-desc" data-i18n="launchHint">Run an app that ignores the system proxy with this connection's proxy variables.</p>
+              <p class="setup-desc" data-i18n="perAppHint">
+                Save the apps you use through the tunnel and launch each one with a single click.
+                Chromium and Electron apps receive their proxy settings automatically.
+              </p>
               <div class="launch-chips" id="launchPresets"></div>
-              <input
-                type="text"
-                id="launchPath"
-                class="text-input"
-                spellcheck="false"
-                autocomplete="off"
-                placeholder="C:\Program Files\App\app.exe" />
-              <button class="btn primary sm" id="launchBtn" type="button" data-i18n="launchRun">Launch</button>
+              <div class="per-app-list" id="perAppList"></div>
+              <p class="setup-desc per-app-empty" id="perAppEmpty" data-i18n="perAppEmpty">
+                No apps saved yet. Add one below.
+              </p>
+              <div class="per-app-add">
+                <input
+                  type="text"
+                  id="perAppPath"
+                  class="text-input"
+                  spellcheck="false"
+                  autocomplete="off"
+                  dir="ltr"
+                  placeholder="C:\Program Files\App\app.exe"
+                  data-i18n-placeholder="perAppPathPlaceholder" />
+                <input
+                  type="text"
+                  id="perAppName"
+                  class="text-input"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="Name (optional)"
+                  data-i18n-placeholder="perAppNamePlaceholder" />
+                <div class="per-app-add-actions">
+                  <button class="btn ghost sm" id="perAppBrowse" type="button" data-i18n="perAppBrowse">
+                    Browse…
+                  </button>
+                  <button class="btn primary sm" id="perAppAdd" type="button" data-i18n="perAppAdd">
+                    Add
+                  </button>
+                </div>
+              </div>
+              <button class="btn ghost sm" id="perAppRunningToggle" type="button" data-i18n="perAppFromRunning">
+                Choose from running apps
+              </button>
+              <div class="per-app-running hidden" id="perAppRunning">
+                <input
+                  type="text"
+                  id="perAppRunningSearch"
+                  class="text-input"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="Search running apps"
+                  data-i18n-placeholder="perAppRunningSearch" />
+                <div class="per-app-running-list" id="perAppRunningList"></div>
+                <p class="setup-desc hidden" id="perAppRunningEmpty"></p>
+              </div>
               <small class="setup-desc" id="launchStatus"></small>
+              <small class="setup-desc per-app-note" data-i18n="perAppLimitation">
+                Apps that are already running, and their background helpers, may still bypass the
+                proxy. Full per-process capture is planned for a future update.
+              </small>
             </div>
           </div>
 

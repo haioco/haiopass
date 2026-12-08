@@ -6,10 +6,19 @@ const autostartToggle = document.getElementById('autostartToggle');
 const closeToTrayToggle = document.getElementById('closeToTrayToggle');
 const quicBlockToggle = document.getElementById('quicBlockToggle');
 const gamingToggle = document.getElementById('gamingToggle');
-const launchPath = document.getElementById('launchPath');
-const launchBtn = document.getElementById('launchBtn');
 const launchStatus = document.getElementById('launchStatus');
 const launchPresets = document.getElementById('launchPresets');
+const perAppList = document.getElementById('perAppList');
+const perAppEmpty = document.getElementById('perAppEmpty');
+const perAppPath = document.getElementById('perAppPath');
+const perAppName = document.getElementById('perAppName');
+const perAppBrowse = document.getElementById('perAppBrowse');
+const perAppAdd = document.getElementById('perAppAdd');
+const perAppRunningToggle = document.getElementById('perAppRunningToggle');
+const perAppRunning = document.getElementById('perAppRunning');
+const perAppRunningList = document.getElementById('perAppRunningList');
+const perAppRunningSearch = document.getElementById('perAppRunningSearch');
+const perAppRunningEmpty = document.getElementById('perAppRunningEmpty');
 
 const t = () => translations[document.documentElement.lang] || translations.en;
 
@@ -107,6 +116,8 @@ window.settingsModule = {
     closeToTrayToggle.checked = state.minimizeToTray !== false;
     quicBlockToggle.checked = Boolean(state.blockQuic);
     if (gamingToggle) gamingToggle.checked = Boolean(state.gamingMode);
+
+    await refreshPerAppList();
   },
 };
 
@@ -147,7 +158,7 @@ gamingToggle?.addEventListener('change', () => {
   });
 });
 
-/* Per-app launch: no driver, just proxy environment variables. */
+/* Per-app routing: saved apps and one-click proxied launch. */
 const LAUNCH_PRESETS = navigator.userAgent.includes('Windows')
   ? [
       ['Cursor', '%LOCALAPPDATA%\\Programs\\Cursor\\Cursor.exe'],
@@ -167,6 +178,13 @@ const LAUNCH_PRESETS = navigator.userAgent.includes('Windows')
         ['Terminal', '/usr/bin/x-terminal-emulator'],
       ];
 
+let runningApps = [];
+let runningAppsLoaded = false;
+
+function setLaunchStatus(message) {
+  if (launchStatus) launchStatus.textContent = message || '';
+}
+
 function renderLaunchPresets() {
   if (!launchPresets) return;
   launchPresets.textContent = '';
@@ -176,7 +194,8 @@ function renderLaunchPresets() {
     chip.className = 'chip';
     chip.textContent = label;
     chip.addEventListener('click', () => {
-      if (launchPath) launchPath.value = path;
+      if (perAppPath) perAppPath.value = path;
+      if (perAppName && !perAppName.value.trim()) perAppName.value = label;
     });
     launchPresets.appendChild(chip);
   }
@@ -184,30 +203,198 @@ function renderLaunchPresets() {
 
 renderLaunchPresets();
 
-launchBtn?.addEventListener('click', async () => {
-  const path = launchPath?.value.trim();
+function perAppRow(app) {
+  const text = t();
+  const row = document.createElement('div');
+  row.className = 'per-app-item';
+
+  const copy = document.createElement('div');
+  copy.className = 'per-app-copy';
+
+  const name = document.createElement('div');
+  name.className = 'per-app-name';
+  name.textContent = app.name;
+
+  const path = document.createElement('div');
+  path.className = 'per-app-path';
+  path.textContent = app.path;
+  path.title = app.path;
+
+  copy.append(name, path);
+
+  const actions = document.createElement('div');
+  actions.className = 'per-app-actions';
+
+  const launch = document.createElement('button');
+  launch.type = 'button';
+  launch.className = 'btn primary sm';
+  launch.textContent = text.perAppLaunch || text.launchRun || 'Launch';
+  launch.addEventListener('click', async () => {
+    launch.disabled = true;
+    setLaunchStatus('');
+    try {
+      const result = await invoke('launch_per_app', { id: app.id });
+      const note = result && result.chromium ? ` ${text.perAppChromiumNote}` : '';
+      setLaunchStatus(`${text.perAppLaunchOk}: ${app.name}.${note}`);
+    } catch (error) {
+      setLaunchStatus(`${text.launchFailed}: ${error}`);
+    } finally {
+      launch.disabled = false;
+    }
+  });
+
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'btn ghost sm';
+  remove.textContent = text.perAppRemove || 'Remove';
+  remove.addEventListener('click', async () => {
+    remove.disabled = true;
+    try {
+      await invoke('remove_per_app', { id: app.id });
+      await refreshPerAppList();
+    } catch (error) {
+      setLaunchStatus(`${text.launchFailed}: ${error}`);
+      remove.disabled = false;
+    }
+  });
+
+  actions.append(launch, remove);
+  row.append(copy, actions);
+  return row;
+}
+
+async function refreshPerAppList() {
+  if (!perAppList) return;
+  try {
+    const apps = await invoke('list_per_app');
+    perAppList.textContent = '';
+    for (const app of apps) perAppList.appendChild(perAppRow(app));
+    if (perAppEmpty) perAppEmpty.classList.toggle('hidden', apps.length > 0);
+  } catch (error) {
+    setLaunchStatus(`${t().settingsLoadFailed}: ${error}`);
+  }
+}
+
+async function addCurrentApp() {
+  const path = perAppPath?.value.trim();
   if (!path) {
-    if (launchStatus) launchStatus.textContent = t().launchNoPath;
+    setLaunchStatus(t().launchNoPath);
     return;
   }
-  launchBtn.disabled = true;
+
+  perAppAdd.disabled = true;
   try {
-    await invoke('launch_app', { path });
-    if (launchStatus) launchStatus.textContent = t().launchOk;
+    const entry = await invoke('add_per_app', {
+      name: perAppName?.value || '',
+      path,
+    });
+    if (perAppPath) perAppPath.value = '';
+    if (perAppName) perAppName.value = '';
+    await refreshPerAppList();
+    setLaunchStatus(`${t().perAppAdded}: ${entry.name}`);
   } catch (error) {
-    if (launchStatus) launchStatus.textContent = `${t().launchFailed}: ${error}`;
+    setLaunchStatus(`${t().perAppAddFailed}: ${error}`);
   } finally {
-    launchBtn.disabled = false;
+    perAppAdd.disabled = false;
+  }
+}
+
+perAppAdd?.addEventListener('click', addCurrentApp);
+[perAppPath, perAppName].forEach((input) => {
+  input?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') addCurrentApp();
+  });
+});
+
+perAppBrowse?.addEventListener('click', async () => {
+  perAppBrowse.disabled = true;
+  try {
+    const path = await invoke('pick_app_path');
+    if (path) {
+      if (perAppPath) perAppPath.value = path;
+      if (perAppName && !perAppName.value.trim()) {
+        const base = path.split(/[\\/]/).pop() || '';
+        perAppName.value = base.replace(/\.(exe|app|sh|bin)$/i, '');
+      }
+    }
+  } catch (error) {
+    setLaunchStatus(`${t().launchFailed}: ${error}`);
+  } finally {
+    perAppBrowse.disabled = false;
   }
 });
 
-// Refresh the preset rows when the UI language changes.
-window.addEventListener('app:language', () => {
-  if (presetsList.childElementCount > 0) {
-    window.settingsModule.loadPresets().catch((error) => {
-      reportError(String(error) || t().settingsLoadFailed);
-    });
+function renderRunningApps(filter) {
+  if (!perAppRunningList) return;
+  const text = t();
+  const query = (filter || '').trim().toLowerCase();
+  const matches = runningApps.filter(
+    (app) =>
+      !query ||
+      app.name.toLowerCase().includes(query) ||
+      app.path.toLowerCase().includes(query)
+  );
+
+  perAppRunningList.textContent = '';
+  if (perAppRunningEmpty) {
+    perAppRunningEmpty.textContent = text.perAppRunningEmpty;
+    perAppRunningEmpty.classList.toggle('hidden', matches.length > 0);
   }
+
+  for (const app of matches.slice(0, 200)) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'per-app-run-item';
+
+    const name = document.createElement('span');
+    name.className = 'per-app-run-name';
+    name.textContent = app.name;
+
+    const path = document.createElement('span');
+    path.className = 'per-app-run-path';
+    path.textContent = app.path;
+    path.title = app.path;
+
+    row.append(name, path);
+    row.addEventListener('click', () => {
+      if (perAppPath) perAppPath.value = app.path;
+      if (perAppName && !perAppName.value.trim()) perAppName.value = app.name;
+      perAppRunning?.classList.add('hidden');
+      setLaunchStatus('');
+    });
+    perAppRunningList.appendChild(row);
+  }
+}
+
+perAppRunningToggle?.addEventListener('click', async () => {
+  if (!perAppRunning) return;
+  const opening = perAppRunning.classList.contains('hidden');
+  perAppRunning.classList.toggle('hidden', !opening);
+  if (!opening) return;
+
+  if (!runningAppsLoaded) {
+    perAppRunningToggle.disabled = true;
+    try {
+      runningApps = await invoke('list_running_apps');
+      runningAppsLoaded = true;
+    } catch (error) {
+      setLaunchStatus(`${t().launchFailed}: ${error}`);
+    } finally {
+      perAppRunningToggle.disabled = false;
+    }
+  }
+  renderRunningApps(perAppRunningSearch?.value || '');
+});
+
+perAppRunningSearch?.addEventListener('input', () => {
+  renderRunningApps(perAppRunningSearch.value);
+});
+
+// Refresh translated rows when the UI language changes.
+window.addEventListener('app:language', () => {
+  window.settingsModule.loadPresets().catch((error) => {
+    reportError(String(error) || t().settingsLoadFailed);
+  });
 });
 
 /* ------------------------------------------------------------------ */

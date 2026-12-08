@@ -33,6 +33,17 @@ pub enum ConfigSource {
     Haiogate,
 }
 
+/// A user-saved application that can be launched through the tunnel with one
+/// click. Phase 1 is driver-free: the child process gets proxy env vars and,
+/// for Chromium/Electron apps, Chromium's `--proxy-server` flags.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PerAppEntry {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct State {
@@ -94,6 +105,10 @@ pub struct State {
     /// identity domains that broke Gemini/Flow sign-in.
     #[serde(default)]
     pub preset_revision: u32,
+    /// Saved apps for the per-app routing card. Missing on old `state.json`
+    /// files, hence `serde(default)`.
+    #[serde(default)]
+    pub per_app_apps: Vec<PerAppEntry>,
 }
 
 fn default_enabled() -> bool { false }
@@ -127,6 +142,7 @@ impl Default for State {
             haiogate_account_id: None,
             device_certificate: None,
             preset_revision: 0,
+            per_app_apps: Vec::new(),
         }
     }
 }
@@ -208,6 +224,25 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_app_apps_default_to_empty_and_round_trip() {
+        let state: State = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert!(state.per_app_apps.is_empty());
+
+        let state = State {
+            per_app_apps: vec![PerAppEntry {
+                id: "a".into(),
+                name: "Cursor".into(),
+                path: "/tmp/Cursor".into(),
+            }],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(json.contains("\"perAppApps\""));
+        let back: State = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.per_app_apps, state.per_app_apps);
+    }
 
     #[test]
     fn legacy_state_defaults_to_manual_source() {

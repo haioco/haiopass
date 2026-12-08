@@ -34,7 +34,17 @@ It does **not** sign, notarize or publish. Artifacts are QA-only.
 
 There is no TUN driver in this app. Per-app routing is implemented by launching
 the target application with `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` pointing at the
-local listener (Settings → «اجرای برنامه از تونل»). Apps that ignore proxy
-environment variables (some Electron builds, games) still need a system-wide
-TUN, which needs a signed kernel driver and admin rights — out of scope for this
-release and not promised in the UI.
+local listener (Settings → «مسیریابی برنامه‌ها»). Saved apps live in
+`state.json` (`perAppApps`) and can be added with the file picker, by pasting a
+path, or by picking a running process.
+
+Chromium/Electron targets (`chrome`, `msedge`, `code`, `cursor`, `antigravity`,
+a bundled `resources/app.asar`, …) additionally receive
+`--proxy-server=http://127.0.0.1:<http port>`, because their network stack
+ignores the environment variables.
+
+Limits: this is launch-time configuration. A process that is already running,
+and helper processes an app starts on its own (Node language servers, updater
+daemons), may not inherit the proxy. Transparent per-process capture needs a
+signed TUN/WFP driver with admin rights — out of scope for this release and not
+promised in the UI.
