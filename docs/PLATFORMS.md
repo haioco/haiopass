@@ -33,6 +33,28 @@ Nothing is code-signed today. The release workflow signs only when
   is a Developer ID certificate plus `APPLE_ID`/`APPLE_TEAM_ID` notarization in
   `release.yml`.
 
+## State honesty on macOS 14+
+
+On macOS 15+ `networksetup -setautoproxyurl` needs root, so enabling the proxy
+shows a single administrator-password prompt (via `osascript`). Two things can go
+wrong, and both used to end as a green «Connected» badge with no traffic:
+
+- **The prompt is cancelled** — `osascript` exits with `-128`.
+- **macOS blocks the prompt** (Automation permission) — `osascript` exits with
+  `-1743`; the app must be allowed in System Settings → Privacy & Security →
+  Automation.
+
+Since 3.2.0 the app verifies the PAC by reading `networksetup
+-getautoproxyurl` back. If the takeover did not land, `enable_proxy` now tears
+down the tunnel and the local listeners and fails with an
+`os_proxy_not_applied: …` error; the UI shows the cause (cancelled prompt,
+blocked permission, or the raw reason) instead of a false «Connected». The
+support bundle and `/status` also carry `osProxyApplied`.
+
+Builds older than 3.2.0 do not have the `-2741` AppleScript quoting fix, so their
+elevation prompt fails silently on macOS 15/26 — never hand out 2.0.6 or 4.0.0
+DMGs to Mac users.
+
 ## What CI does (and does not)
 
 `.github/workflows/platform-matrix.yml` builds, on demand and on tags:

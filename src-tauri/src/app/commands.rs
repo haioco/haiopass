@@ -166,12 +166,23 @@ pub async fn enable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Va
     //    feature; without consent we stay a plain local proxy and ask the
     //    UI to explain what enabling the takeover would do.
     if proxy_consent {
-        let mut os_proxy = state.os_proxy.write().await;
-        os_proxy.backup().await.map_err(|e| e.to_string())?;
-        os_proxy
-            .apply(format!("127.0.0.1:{}", http_port))
-            .await
-            .map_err(|e| e.to_string())?;
+        let applied = {
+            let mut os_proxy = state.os_proxy.write().await;
+            match os_proxy.backup().await {
+                Ok(()) => os_proxy.apply(format!("127.0.0.1:{}", http_port)).await,
+                Err(e) => Err(e),
+            }
+        };
+        if let Err(e) = applied {
+            // The tunnel and both local listeners are already up at this
+            // point. Leaving them running while the system proxy is not in
+            // place is what produced the «وصل است ولی هیچ سایتی باز
+            // نمی‌شود» tickets on macOS: the badge said connected, the
+            // traffic never left. Tear everything down and fail loudly.
+            tracing::error!("OS proxy takeover failed, rolling back: {}", e);
+            let _ = disable_inner(&app_handle, state.inner()).await;
+            return Err(os_proxy_failure(&e));
+        }
     } else {
         let _ = app_handle.emit(
             "consent:os-proxy",
@@ -259,9 +270,27 @@ pub async fn enable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Va
     Ok(serde_json::json!({ "success": true }))
 }
 
+/// Machine-readable prefix for "the system proxy could not be applied".
+/// The UI keys off it to show a localized, actionable message instead of
+/// the raw OS error.
+pub const OS_PROXY_FAILURE_CODE: &str = "os_proxy_not_applied";
+
+fn os_proxy_failure(e: impl std::fmt::Display) -> String {
+    format!("{}: {}", OS_PROXY_FAILURE_CODE, e)
+}
+
 #[tauri::command]
 pub async fn disable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    let state = app_handle.state::<std::sync::Arc<AppState>>();
+    let state = app_handle.state::<std::sync::Arc<AppState>>().inner().clone();
+    disable_inner(&app_handle, &state).await
+}
+
+/// The body of `disable_proxy`, also used by `enable_proxy` as a rollback when
+/// the OS proxy takeover fails after the tunnel and listeners already started.
+async fn disable_inner(
+    app_handle: &tauri::AppHandle,
+    state: &std::sync::Arc<AppState>,
+) -> Result<serde_json::Value, String> {
     // Mark disabled FIRST so health-monitor / watchdog see enabled==false
     // and do not restart the VPN right after we stop it.
     {
@@ -322,7 +351,7 @@ pub async fn disable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::V
         let gate = state.tunnel.read().await;
         gate.clear().await;
     }
-    crate::app::events::emit_tunnel_status(&app_handle, false).await;
+    crate::app::events::emit_tunnel_status(app_handle, false).await;
 
     // Remove sentinel
     remove_sentinel();
@@ -335,7 +364,7 @@ pub async fn disable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::V
     }
 
     let _ = app_handle.emit("status:update", serde_json::json!({"enabled": false}));
-    crate::tray::update_status(&app_handle, false);
+    crate::tray::update_status(app_handle, false);
 
     Ok(serde_json::json!({ "success": true }))
 }
@@ -345,10 +374,14 @@ pub async fn get_status(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, std::sync::Arc<AppState>>,
 ) -> Result<serde_json::Value, String> {
+    // Whether the PAC/registry/gsettings takeover is actually in place. The UI
+    // must not report «Connected» when this is false while the user is enabled.
+    let os_proxy_applied = state.os_proxy.read().await.is_applied();
     let config = state.config.read().await;
     let s = config.get();
     Ok(serde_json::json!({
         "enabled": s.enabled,
+        "osProxyApplied": os_proxy_applied,
         "domainCount": s.cached_domains.len(),
         "bypassCount": s.bypass_domains.len(),
         "proxyPort": s.proxy_port,
@@ -572,6 +605,9 @@ pub async fn collect_diagnostics(
         "platform": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "enabled": enabled,
+        // Whether the system-level takeover (PAC/registry/gsettings) is really
+        // in place — the macOS "connected but no site opens" reports fail here.
+        "osProxyApplied": state.os_proxy.read().await.is_applied(),
         "configSource": config_source,
         "haiogateAccountId": haiogate_account_id,
         "ports": {
@@ -907,7 +943,7 @@ pub async fn set_proxy_consent(
         os_proxy
             .apply(format!("127.0.0.1:{}", http_port))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(os_proxy_failure)?;
     } else if !consent {
         // Revoking consent also undoes a live takeover.
         let mut os_proxy = state.os_proxy.write().await;

@@ -3,6 +3,19 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
+## Unreleased
+
+- **macOS never lies about being connected.** When the PAC/registry/gsettings
+  takeover fails, `enable_proxy` now rolls back the tunnel and both local
+  listeners and returns an `os_proxy_not_applied: …` error instead of leaving
+  the UI green while no traffic is routed.
+- The macOS elevation failure is classified: cancelled admin prompt (`-128`),
+  blocked Automation permission (`-1743`), no login session (`-600`), otherwise
+  the raw `osascript` reason. Each renders as an actionable sentence in Persian
+  and English.
+- `/status` and the support bundle report `osProxyApplied`; the UI treats
+  `enabled + not applied` as failed rather than connected.
+
 ## 3.2.0 — 2026-12-06
 
 Support-ticket follow-up: fewer «وصل است ولی سایتی باز نمی‌شود» reports, and

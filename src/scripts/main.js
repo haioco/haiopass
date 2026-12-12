@@ -381,6 +381,22 @@ window.showAppError = showError;
 window.showAppNotice = showNotice;
 window.appLoading = setLoading;
 
+// The Rust side prefixes a failed PAC/registry/gsettings takeover with this
+// code. Show the cause the user can act on instead of raw osascript text —
+// on macOS 15+ a cancelled or blocked admin prompt is the whole difference
+// between "connected" and "nothing opens".
+const OS_PROXY_FAILURE_CODE = 'os_proxy_not_applied';
+
+function describeEnableError(error) {
+  const raw = String(error || '');
+  if (!raw.includes(OS_PROXY_FAILURE_CODE)) return raw;
+  const t = translations[currentLang];
+  const detail = raw.split(`${OS_PROXY_FAILURE_CODE}:`)[1]?.trim() || '';
+  if (/cancel|-128/i.test(detail)) return t.osProxyConsentCancelled;
+  if (/-1743|not authorized|automation/i.test(detail)) return t.osProxyAutomationBlocked;
+  return detail ? `${t.osProxyNotApplied} (${detail})` : t.osProxyNotApplied;
+}
+
 function setConn(state, text) {
   connState = state;
   connDot.className = `conn-dot ${state}`;
@@ -512,7 +528,7 @@ window.appHasConfig = false;
 window.appEnableProxy = async () => {
   const res = await invoke('enable_proxy');
   if (!res || !res.success) {
-    throw new Error(res?.error || translations[currentLang].unknownError);
+    throw new Error(describeEnableError(res?.error) || translations[currentLang].unknownError);
   }
   await loadStatus();
   return res;
@@ -568,6 +584,9 @@ function applyStatusLabels(data, skipHealth = false) {
     // traffic never reaches it. Do not report a false "Connected" state.
     setConn('failed', t.consentNeeded);
     consentModal?.classList.remove('hidden');
+  } else if (enabled && data.osProxyApplied === false) {
+    // Enabled on paper, but no system takeover: never show «Connected».
+    setConn('failed', t.osProxyNotApplied);
   } else if (enabled) {
     if (!skipHealth) runHealthCheck();
   } else {
@@ -1000,9 +1019,9 @@ toggle.addEventListener('change', async () => {
       : await invoke('disable_proxy');
 
     ok = Boolean(res && res.success);
-    if (!ok) showError(res?.error || t.unknownError);
+    if (!ok) showError(describeEnableError(res?.error) || t.unknownError);
   } catch (error) {
-    showError(String(error) || t.unknownError);
+    showError(describeEnableError(error) || t.unknownError);
   } finally {
     setLoading(false);
   }

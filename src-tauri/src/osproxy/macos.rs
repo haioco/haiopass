@@ -51,19 +51,28 @@ fn run_elevated(snippet: &str) -> Result<String> {
         .map_err(|e| HaioError::OsProxy(format!("failed to run osascript: {}", e)))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let stderr = stderr.trim();
-        // osascript reports a cancelled password dialog as error -128.
-        if stderr.contains("-128") || stderr.contains("User canceled") {
-            return Err(HaioError::OsProxy(
-                "admin authorization was cancelled — the system proxy cannot be enabled without it".into(),
-            ));
-        }
-        return Err(HaioError::OsProxy(format!(
-            "elevated networksetup failed: {}",
-            stderr
-        )));
+        return Err(HaioError::OsProxy(explain_elevation_failure(&stderr)));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Turn an `osascript` failure into an actionable sentence. The remedy
+/// differs per cause, and these are exactly the errors macOS 14/15/26 users
+/// hit when the admin prompt never reaches them:
+///   -128 user cancelled, -1743 Automation permission, -600 no login session.
+pub fn explain_elevation_failure(stderr: &str) -> String {
+    let s = stderr.trim();
+    let lower = s.to_lowercase();
+    if s.contains("-128") || lower.contains("user canceled") || lower.contains("user cancelled") {
+        return "the macOS administrator prompt was cancelled — the system proxy stays off until you accept it".into();
+    }
+    if s.contains("-1743") || lower.contains("not authorized") || lower.contains("automation") {
+        return "macOS blocked the administrator prompt (Automation permission) — allow HaioBypass in System Settings > Privacy & Security > Automation, then enable the proxy again".into();
+    }
+    if s.contains("-600") || lower.contains("not running") {
+        return "the macOS security agent was not reachable — log in at the desktop (not over SSH) and retry".into();
+    }
+    format!("the macOS administrator prompt failed: {}", s)
 }
 
 fn get_active_services() -> Result<Vec<String>> {
@@ -200,5 +209,28 @@ mod tests {
     #[test]
     fn applescript_quote_escapes_backslash_and_quote() {
         assert_eq!(applescript_quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
+    }
+
+    #[test]
+    fn cancelled_admin_prompt_explains_the_consequence() {
+        let msg = explain_elevation_failure("execution error: User canceled. (-128)");
+        assert!(msg.contains("cancelled"), "{msg}");
+        assert!(msg.contains("system proxy stays off"), "{msg}");
+    }
+
+    #[test]
+    fn automation_permission_failure_names_the_settings_pane() {
+        let msg = explain_elevation_failure(
+            "execution error: Not authorized to send Apple events to System Events. (-1743)",
+        );
+        assert!(msg.contains("Privacy & Security"), "{msg}");
+        assert!(msg.contains("Automation"), "{msg}");
+    }
+
+    #[test]
+    fn unknown_osascript_failure_keeps_the_raw_reason() {
+        let msg = explain_elevation_failure("execution error: something else (-2700)");
+        assert!(msg.contains("-2700"), "{msg}");
+        assert!(msg.contains("administrator prompt failed"), "{msg}");
     }
 }
