@@ -1,14 +1,14 @@
 # Platform support matrix
 
-Updated: 2026-12-02 · app 3.0.0
+Updated: 2026-12-12 · app 3.2.0
 
 | Platform | Status | Artifact | Verification |
 |---|---|---|---|
 | Windows 10/11 x64 | **Supported** | `HaioBypass_x.y.z_x64-setup.exe` (NSIS) | Installed and exercised on Windows 10 Enterprise LTSC 19044.1288: tunnel 204, single instance, WebView2 present |
 | Windows 7 x64 | **Not working — mislabeled** | `HaioBypassWin7_*_x64-setup.exe` is built with the same Rust stable toolchain as Win10 and imports `kernel32!GetSystemTimePreciseAsFileTime`, `bcryptprimitives.dll` and `api-ms-win-core-synch-l1-2-0.dll`, all Windows 8+; it aborts at load with `GetSystemTimePreciseAsFileTime could not be located in KERNEL32.dll` | A real Win7 build needs Rust ≤1.77 (dropped in 1.78) or a patched std; tracked in issue #30 |
 | Windows x86 (32-bit) | **Supported** (Windows 10/11 only) | `HaioBypass_x.y.z_x86-setup.exe` (NSIS) | Published by `release.yml` since the win10-x86 matrix row; no Win7 API compatibility (see below) |
-| macOS 11+ Apple Silicon | Supported (unsigned builds only) | `.app` / `.dmg` from CI | Compiles; no notarization yet, so Gatekeeper warns |
-| macOS 11+ Intel | Supported (unsigned builds only) | `.app` from CI | Compiles in CI |
+| macOS 11+ Apple Silicon | Supported (unsigned, not notarized) | `HaioBypass_x.y.z_aarch64.dmg` from the release | Compiles; Gatekeeper reports "damaged" until the quarantine flag is removed (see Signing) |
+| macOS 11+ Intel | Supported (unsigned, not notarized) | `HaioBypass_x.y.z_x64.dmg` from the release | Compiles; same Gatekeeper quarantine workaround |
 | Linux x86_64 | Supported | `.deb` | Built and run on Debian/Ubuntu: 204 through HTTP and SOCKS5 |
 | Windows ARM64 | Not built | — | Would need `aarch64-pc-windows-msvc` + WebView2 ARM runtime |
 
@@ -19,6 +19,19 @@ Nothing is code-signed today. The release workflow signs only when
 
 - SmartScreen shows "Unknown publisher".
 - Some AV engines quarantine the installer. See `AV-FP-SUBMISSIONS.md`.
+- **macOS:** the `.app` carries only the linker's ad-hoc signature (no
+  `_CodeSignature`, no Developer ID, no notarization), so a downloaded copy hits
+  *"HaioBypass is damaged and can't be opened. You should move it to the Trash."*
+  The file is fine — the quarantine flag must be cleared once:
+
+  ```bash
+  sudo xattr -dr com.apple.quarantine /Applications/HaioBypass.app
+  ```
+
+  The panel download center shows this command on the macOS tab
+  (`frontend/src/features/haiogate/components/download-center.tsx`). The real fix
+  is a Developer ID certificate plus `APPLE_ID`/`APPLE_TEAM_ID` notarization in
+  `release.yml`.
 
 ## What CI does (and does not)
 
