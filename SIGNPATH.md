@@ -127,6 +127,37 @@ reputation. To accelerate this:
    days. Subsequent builds (signed with the same cert) won't trigger
    SmartScreen warnings.
 
+## Plan B — paid publisher certificate (when SignPath stalls)
+
+Status 2026-12: the SignPath Foundation application has been submitted more
+than once with **no response**, so the free pipeline above is not a plan we
+can depend on. Keep it wired, but treat signing as unsolved until a
+certificate exists.
+
+What is actually available to a publisher based in Iran:
+
+| Option | Price | Fit |
+|---|---|---|
+| **Certum Open Source Code Signing** (SimplySign cloud) | ~€49/yr | Best fit: individuals maintaining a public OSS project; no USB token, HSM-backed key, TOTP-based signing from CI. Requires Certum identity verification — an Iranian national ID/passport is the risk point, not the price. |
+| Certum / SSL.com / Sectigo **OV code signing** | €180–400/yr | Same cloud-signing model, no OSS requirement. An organisation must pass CA/B Forum identity vetting; a non-Iranian legal entity is the realistic route. |
+| **Azure Trusted Signing** | $9.99/mo | **Not available**: organisations only in USA/Canada/EU/UK, individuals only USA/Canada. |
+| **Microsoft Store (MSIX)** | $19 one-time | Store re-signs the package, but a circumvention tool is unlikely to pass Store policy. |
+| Self-signed / test cert | free | No effect on SmartScreen or Defender. |
+
+Certum's flow: buy "Open Source Code Signing in the Cloud", complete the
+identity check, then sign from a Windows runner with SimplySign Desktop
+(the private key never leaves Certum's HSM; CI passes a TOTP). Do **not** put
+the TOTP seed or the SimplySign credentials in the repo — repository secrets
+only, and only after the certificate is issued.
+
+Until a certificate exists, the mitigations that do not need one are:
+
+1. Portable ZIP instead of the NSIS installer (`docs/DOWNLOADS.md`).
+2. Per-release false-positive submissions (`scripts/av-fp-report.sh` +
+   `AV-FP-SUBMISSIONS.md`) — one submission never covers the next hash.
+3. A self-hosted mirror (`scripts/publish-mirror.sh`) so downloads do not
+   depend on GitHub, which is itself blocked for many users.
+
 ## Troubleshooting
 
 **Workflow uploaded the unsigned build instead of signing it.**

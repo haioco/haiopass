@@ -1,17 +1,22 @@
-# AV False-Positive Submission Guide — HaioBypass v2.0.6 (current)
+# AV False-Positive Submission Guide — HaioBypass v3.2.0 (current)
 
-> Update the version/hash block below for every release before submitting.
-> Detections must be re-checked per release: upload to VirusTotal, pick the
-> exact labels vendors report for THAT hash, and submit that hash.
+> Vendors re-classify **per hash**: a submission for the previous release does
+> not protect the next one. After publishing, run
+> `scripts/av-fp-report.sh v<version>` — it downloads the release assets,
+> writes `HASHES.txt` + a pre-filled `SUBMISSION.txt`, then paste that text
+> into the portals below and quote the labels **that engine reports for that
+> exact hash**.
+>
+> The portable ZIP (`HaioBypass_<version>_x64-portable.zip`) is part of the
+> same pack: support can hand it to users whose AV quarantines `setup.exe`.
 
-File: `HaioBypass_2.0.6_x64-setup.exe`
-SHA256: `184c7ac4fd54dbf2624e2b238aaec8a7b672c31205f1699ac928760c795062db`
-Size: 5.86 MB (6,138,291 bytes)
-VirusTotal: https://www.virustotal.com/gui/file/184c7ac4fd54dbf2624e2b238aaec8a7b672c31205f1699ac928760c795062db
+File: `HaioBypass_3.2.0_x64-setup.exe`
+SHA256: `34d0718195475b0fa4d524914b92c3b59062c4b403cbc99caca87cca97e296e1`
+Size: 6,756,242 bytes
+Unsigned: yes — PE certificate table is empty (offset=0 size=0)
 
 Also affected (same pipeline, unsigned):
-- `HaioBypassWin7_2.0.6_x64-setup.exe` — SHA256 `dccd19f071f11b7bb257512d23929a31538875ca493318e9e32540b90395c050`
-- `HaioBypass_2.0.6_x64_en-US.msi` — SHA256 `cecfd8767eb7fa6300c6b8c60e49045064e668dd2c0c869fc73a96adb81684e4`
+- `HaioBypass_3.2.0_x64_en-US.msi` — SHA256 `8de75d053632db073fe7a50655aa25b8869615b38dd3d35c7b369220b3b3188e`
 
 **Root cause (verified 2026-11):** every published Windows asset is
 *unsigned* — the setup.exe PE Certificate Table is empty (offset=0 size=0)
@@ -24,10 +29,10 @@ signed-verified WebView2 repair) already shipped in v2.0.4+.
 
 ## Download the file
 ```bash
-curl -sL -o HaioBypass_2.0.6_x64-setup.exe \
-  "https://github.com/haioco/haiopass/releases/download/v2.0.6/HaioBypass_2.0.6_x64-setup.exe"
-sha256sum HaioBypass_2.0.6_x64-setup.exe
-# Should be: 184c7ac4fd54dbf2624e2b238aaec8a7b672c31205f1699ac928760c795062db
+curl -sL -o HaioBypass_3.2.0_x64-setup.exe \
+  "https://github.com/haioco/haiopass/releases/download/v3.2.0/HaioBypass_3.2.0_x64-setup.exe"
+sha256sum HaioBypass_3.2.0_x64-setup.exe
+# Should be: 34d0718195475b0fa4d524914b92c3b59062c4b403cbc99caca87cca97e296e1
 ```
 
 ## Submission text (English)
@@ -38,22 +43,22 @@ HaioBypass is an open-source anti-sanction circumvention tool (MIT licensed)
 that helps users in sanctioned countries access cloud services. The source code
 is publicly available at https://github.com/haioco/haiopass.
 
-The v2.0.6 installer (NSIS-based, built with Tauri v2 + Rust) is flagged as
-"Trojan/HackTool.Proxy" by heuristic engines. It is a local HTTP proxy that
-routes traffic for user-chosen domains through a user-configured proxy
-server. Since v2.0.4 the tunnel runs fully in-process: no payload is
-dropped to disk, no hidden child processes, no scheduled-task persistence,
-no kill-by-name. Every side effect (system proxy, firewall rule, dev-tool
-configs) is opt-in and documented at
+The v3.2.0 installer (NSIS-based, built with Tauri v2 + Rust) is flagged by
+heuristic engines. It is a local HTTP proxy that routes traffic for
+user-chosen domains through a user-configured proxy server. Since v2.0.4 the
+tunnel runs fully in-process: no payload is dropped to disk, no hidden child
+processes, no scheduled-task persistence, no kill-by-name. Every side effect
+(system proxy, firewall rule, dev-tool configs) is opt-in and documented at
 https://github.com/haioco/haiopass/blob/main/TRANSPARENCY.md
 
 This is legitimate, user-controlled proxy functionality, NOT malware.
 
 The file is the official installer from our GitHub release:
-https://github.com/haioco/haiopass/releases/tag/v2.0.6
+https://github.com/haioco/haiopass/releases/tag/v3.2.0
 
-We are finalizing free OSS code signing via SignPath Foundation; signed
-builds will follow. Until then, please whitelist or reclassify this file.
+Code signing is not available to this publisher yet (the free OSS SignPath
+programme never responded); a paid OV certificate is being evaluated. Until
+then, please whitelist or reclassify this file.
 The detection label reported is:
 - Microsoft: <fill exact label from your engine, e.g. Trojan:Win32/Wacatac.B!ml>
 - ESET: <e.g. WinGo/HackTool.Proxy.A>

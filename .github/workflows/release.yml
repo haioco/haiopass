@@ -76,6 +76,49 @@ jobs:
           prerelease: false
           updaterJsonPreferNsis: true
 
+      # Portable, no-install bundle (v2rayN-style). The NSIS installer is a
+      # separate heuristic class for Defender; a ZIP that only contains the
+      # exe is the download support can hand to a user whose AV quarantines
+      # the setup.exe. Built in the same job because tauri-action keeps the
+      # raw binary in target/ (the release only carries bundles).
+      # NOTE: when SignPath is re-enabled, sign the exe BEFORE this step —
+      # otherwise the ZIP will carry the unsigned binary.
+      - name: Assemble portable Windows ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = '${{ github.ref_name }}'.TrimStart('v')
+          $variant = '${{ matrix.variant }}'
+          $name = switch ($variant) {
+            'win10'     { "HaioBypass_${version}_x64-portable.zip" }
+            'win10-x86' { "HaioBypass_${version}_x86-portable.zip" }
+            'win7'      { "HaioBypassWin7_${version}_x64-portable.zip" }
+            default     { throw "unexpected variant: $variant" }
+          }
+          $exe = "src-tauri/target/${{ matrix.target }}/release/haio-bypass.exe"
+          if (-not (Test-Path $exe)) { throw "portable exe missing: $exe" }
+          $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+
+          $stage = Join-Path $env:RUNNER_TEMP 'portable'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe (Join-Path $stage 'haio-bypass.exe')
+
+          # Keep the canonical read-me in sync with THIS build: header version
+          # and the checksum line are rewritten, everything else is verbatim.
+          $lines = Get-Content deploy/portable/START-HERE.txt
+          $lines[0] = "هایو بایپس — نسخهٔ پرتابل (بدون نصب) — $version"
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^[0-9a-f]{64}$') { $lines[$i] = $sha }
+          }
+          Set-Content -Path (Join-Path $stage 'START-HERE.txt') `
+            -Value ($lines -join "`r`n") -Encoding UTF8
+
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $name -CompressionLevel Optimal
+          Write-Host "portable bundle: $name ($((Get-Item $name).Length) bytes, sha256 $sha)"
+          gh release upload '${{ github.ref_name }}' $name --clobber
+
   headless:
     # GUI-free Linux server binary. Built separately (no Tauri, no WebKit) and
     # attached to the same draft release as a plain executable + .tar.gz.
