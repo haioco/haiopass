@@ -97,7 +97,8 @@ jobs:
             'win7'      { "HaioBypassWin7_${version}_x64-portable.zip" }
             default     { throw "unexpected variant: $variant" }
           }
-          $exe = "target/${{ matrix.target }}/release/haio-bypass.exe"
+          $exeName = if ($variant -eq 'win7') { 'haio-bypass-win7.exe' } else { 'haio-bypass.exe' }
+          $exe = "target/${{ matrix.target }}/release/$exeName"
           if (-not (Test-Path $exe)) { throw "portable exe missing: $exe" }
           $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
 
