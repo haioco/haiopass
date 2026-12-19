@@ -26,7 +26,7 @@ cd "$OUT_DIR"
 
 echo ">> downloading assets of ${TAG} from ${REPO}"
 gh release download "$TAG" --repo "$REPO" --dir . --clobber \
-  --pattern 'HaioBypass_*' --pattern 'latest.json' || true
+  --pattern 'HaioBypass*' --pattern 'haiobypass-headless-*' --pattern 'latest.json' || true
 
 # GitHub-hosted manifest is the source of signatures; rewrite only the URLs.
 if [ -f latest.json ]; then
