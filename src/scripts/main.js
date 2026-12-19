@@ -1435,11 +1435,11 @@ listen('domains:updated', () => {
   if (toggle.checked) loadStatus({ skipHealth: true });
 });
 
-listen('health:failed', () => {
+listen('health:failed', (data) => {
   if (!toggle.checked || needsProxyConsent) return;
-  const t = translations[currentLang];
-  setConn('failed', t.failed);
-  showError(t.healthFailed);
+  const text = connectionMessage(data);
+  setConn('failed', text);
+  showError(text);
 });
 
 /* ------------------------------------------------------------------ */
