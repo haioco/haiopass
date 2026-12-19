@@ -1,6 +1,6 @@
 # Platform support matrix
 
-Updated: 2026-12-12 · app 3.2.0
+Updated: 2026-12-19 · app 3.3.0
 
 | Platform | Status | Artifact | Verification |
 |---|---|---|---|

@@ -3,8 +3,23 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
-## Unreleased
+## 3.3.0 — 2026-12-19
 
+- **Per-app routing:** Settings can now save applications and route only those
+  apps through the proxy, with Chromium/Electron proxy flags for apps that
+  ignore the system proxy. Running apps can be relaunched with the new route.
+- Linux per-app routing supports AppImage, Flatpak and Snap installs as well as
+  regular desktop entries.
+- **Truthful health-failure messages:** the `health:failed` handler now shows
+  the actual reason returned by the backend (`key rejected`, `server
+  unreachable`, `proxy down`) instead of always saying «Tunnel unreachable —
+  check your access key».
+- **Portable Windows ZIP in every release:** each Windows build also ships a
+  no-install `HaioBypass_<version>_{x64,x86}-portable.zip` (and the Win7-named
+  variant) containing the binary and `START-HERE.txt`; the read-me teaches the
+  mobile + SMS OTP login flow and the manual config fallback.
+- Added `scripts/av-fp-report.sh` for per-release antivirus false-positive
+  submissions (hashes + English submission text).
 - **macOS never lies about being connected.** When the PAC/registry/gsettings
   takeover fails, `enable_proxy` now rolls back the tunnel and both local
   listeners and returns an `os_proxy_not_applied: …` error instead of leaving
