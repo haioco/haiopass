@@ -310,11 +310,13 @@ async fn relay_tcp(mut client: TcpStream, tunnel: GateStream) -> Result<()> {
                     let n = result?;
                     if n == 0 { return Ok(false); }
                     tunnel_write.write_all(&to_tunnel[..n]).await?;
+                    crate::traffic::add_sent(n as u64);
                 }
                 result = tunnel_read.read(&mut to_client) => {
                     let n = result?;
                     if n == 0 { return Ok(false); }
                     client_write.write_all(&to_client[..n]).await?;
+                    crate::traffic::add_recv(n as u64);
                 }
             }
             Ok::<bool, std::io::Error>(true)

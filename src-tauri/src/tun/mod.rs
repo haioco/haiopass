@@ -23,10 +23,33 @@
 //! at start-up; if that IP changes mid-session the gate dials re-enter the
 //! TUN and are handled as ordinary flows (slower, still functional).
 
+pub mod controller;
 pub mod dns;
 pub mod fakeip;
 #[cfg(target_os = "linux")]
+pub mod helper;
+pub mod readiness;
+#[cfg(target_os = "linux")]
 pub mod routes;
+
+/// Command-line switch that turns this executable into the privileged TUN
+/// helper (spawned via pkexec by `tun::controller`). Checked before Tauri
+/// starts so the helper never touches the GUI or the single-instance plugin.
+pub const HELPER_ARG: &str = "--tun-helper";
+
+/// Entry point for `--tun-helper <socket-path> <config-dir>`. Never returns.
+pub fn run_helper_cli(socket_path: String, config_dir: String) -> ! {
+    #[cfg(target_os = "linux")]
+    {
+        helper::run_cli(socket_path, config_dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket_path, config_dir);
+        eprintln!("tunnel helper is only available on Linux in this release");
+        std::process::exit(1);
+    }
+}
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -446,11 +469,13 @@ where
                     let n = result?;
                     if n == 0 { return Ok::<bool, std::io::Error>(false); }
                     b_write.write_all(&to_b[..n]).await?;
+                    crate::traffic::add_sent(n as u64);
                 }
                 result = b_read.read(&mut to_a) => {
                     let n = result?;
                     if n == 0 { return Ok::<bool, std::io::Error>(false); }
                     a_write.write_all(&to_a[..n]).await?;
+                    crate::traffic::add_recv(n as u64);
                 }
             }
             Ok::<bool, std::io::Error>(true)
@@ -558,6 +583,7 @@ async fn relay_udp_tunnel(
                 if n > MAX_DATAGRAM { continue; }
                 let frame = udp::encode_frame(frame_addr, &buf[..n]);
                 if tunnel_write.write_all(&frame).await.is_err() { break; }
+                crate::traffic::add_sent(n as u64);
             }
             result = tunnel_read.read(&mut chunk) => {
                 let n = match result { Ok(n) => n, Err(_) => break };
@@ -571,6 +597,7 @@ async fn relay_udp_tunnel(
                 while let Some((frame, consumed)) = udp::decode_frame(&pending[consumed_total..]) {
                     // Single write per datagram (see dns_session).
                     let _ = stream.write(&frame.payload).await;
+                    crate::traffic::add_recv(frame.payload.len() as u64);
                     consumed_total += consumed;
                 }
                 if consumed_total > 0 {
@@ -603,12 +630,14 @@ async fn relay_udp_direct(
                 let n = match result { Ok(n) => n, Err(_) => break };
                 if n == 0 { break; }
                 if sock.send(&buf[..n]).await.is_err() { break; }
+                crate::traffic::add_sent(n as u64);
             }
             result = sock.recv(&mut reply) => {
                 let n = match result { Ok(n) => n, Err(_) => break };
                 if n == 0 { continue; }
                 // Single write per datagram (see dns_session).
                 let _ = stream.write(&reply[..n]).await;
+                crate::traffic::add_recv(n as u64);
             }
         }
         idle.as_mut().reset(tokio::time::Instant::now() + idle_for);

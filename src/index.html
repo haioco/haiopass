@@ -169,6 +169,20 @@
               </label>
             </div>
 
+            <div class="mode-row" id="modeRow">
+              <div class="segmented mode-segmented" role="group" aria-label="Connection mode">
+                <button type="button" id="modeProxyBtn" data-mode="proxy" data-i18n="connectionModeProxy">Proxy</button>
+                <button type="button" id="modeTunBtn" data-mode="tun" data-i18n="connectionModeTun">Tunnel (TUN)</button>
+              </div>
+              <span class="mode-hint" id="modeHint"></span>
+            </div>
+
+            <div class="traffic-row hidden" id="trafficRow">
+              <span class="traffic-item" id="trafficUpItem"><span class="traffic-arrow up">&#9650;</span><span id="trafficUp">0 B/s</span></span>
+              <span class="traffic-item" id="trafficDownItem"><span class="traffic-arrow down">&#9660;</span><span id="trafficDown">0 B/s</span></span>
+              <span class="traffic-total" id="trafficTotal"></span>
+            </div>
+
             <div class="stats">
               <div class="stat">
                 <span class="stat-value" id="statDomains">&mdash;</span>
@@ -792,6 +806,17 @@
         <div class="consent-actions">
           <button class="btn ghost" id="consentDeny" type="button" data-i18n="consentDeny">Not now</button>
           <button class="btn primary" id="consentAllow" type="button" data-i18n="consentAllow">Allow</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="consent-modal hidden" id="elevateModal" role="dialog" aria-modal="true" aria-labelledby="elevateTitle">
+      <div class="consent-card">
+        <span class="card-label" id="elevateTitle" data-i18n="tunElevateTitle">Administrator access needed</span>
+        <p data-i18n="tunElevateBody">Tunnel mode needs administrator privileges to create the TUN device and routing rules. HaioBypass will ask for your administrator password; the app itself keeps running as a normal user.</p>
+        <div class="consent-actions">
+          <button class="btn ghost" id="elevateCancel" type="button" data-i18n="hgCancel">Cancel</button>
+          <button class="btn primary" id="elevateConfirm" type="button" data-i18n="tunElevateConfirm">Continue with administrator prompt</button>
         </div>
       </div>
     </div>

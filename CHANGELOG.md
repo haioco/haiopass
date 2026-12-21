@@ -5,14 +5,29 @@ The public release line continues from 2.0.6 as **3.0.0**.
 
 ## Unreleased (beta)
 
-- **Tunnel mode (Linux beta):** Settings → Connection mode gains a Tunnel option. While it is
-  on, a TUN interface (`haio0`) with fake-IP DNS captures all traffic: allowlisted domains enter
-  the HaioGate tunnel, everything else goes direct — apps and games that ignore the system proxy
-  need no per-app launch and no manual proxy bridge. Linux only, needs administrator/root,
-  IPv4 only. Ships in prerelease (`-beta`) builds only: the release workflow marks tags
-  containing `-` as GitHub prereleases, so a beta never becomes "latest" and never
-  auto-updates stable installs. Routes and `/etc/resolv.conf` are restored on stop, with
-  crash cleanup from the saved route state.
+- **Tunnel mode (Linux beta):** Proxy/Tunnel switch on the home screen (synced with Settings)
+  shows the active transport and readiness. While it is on, a TUN interface (`haio0`) with
+  fake-IP DNS captures all traffic: allowlisted domains enter the HaioGate tunnel, everything
+  else goes direct — apps and games that ignore the system proxy need no per-app launch and no
+  manual proxy bridge. Linux only, IPv4 only. Ships in prerelease builds only: the release
+  workflow marks tags containing `-` as GitHub prereleases, so a beta never becomes "latest" and
+  never auto-updates stable installs.
+- **Traffic and bandwidth meter:** the home card now shows live up/down rates and the total bytes
+  carried this session (HTTP proxy, SOCKS5 and TUN traffic together), polled once a second while
+  connected and hidden when disconnected.
+- **No root app for tunnel mode:** the GUI keeps running as the normal user. Selecting Tunnel
+  shows a short explanation, then the app raises the system administrator prompt (pkexec) and
+  starts only a small `--tun-helper` process that owns the TUN device, routes, SO_MARK sockets
+  and IP stack; it is driven over a private Unix socket and exits (restoring everything) when
+  the tunnel stops or the app closes. Switching between Proxy and Tunnel while connected
+  restarts the connection in the new mode.
+- **Reboot-safe DNS cleanup:** when the system uses the systemd-resolved stub, tunnel DNS is
+  registered at runtime on the `haio0` link via `resolvectl` instead of editing
+  `/etc/resolv.conf` — after a reboot or crash nothing points at the tunnel address. Other
+  resolvers still use a backed-up `/etc/resolv.conf` that is restored on stop and cleaned up on
+  the helper's next start. Routes, the fwmark rule, table 100 and the gate `/32` exception are
+  restored on stop, on helper signals, on GUI socket EOF, and by the next helper start after a
+  crash.
 
 ## 3.3.2 — 2026-12-21
 

@@ -165,16 +165,60 @@ gamingToggle?.addEventListener('change', () => {
 });
 
 // Switching mode while connected restarts the connection in the new mode
-// (backend-side); a failure (e.g. TUN without admin rights) reverts here.
+// (backend-side). Tunnel mode needs the privileged helper: confirm, then
+// let the backend raise the system pkexec prompt before switching.
 connectionModeSelect?.addEventListener('change', async () => {
   const previous = connectionModeSelect.dataset.current || 'proxy';
+  const next = connectionModeSelect.value;
+  const tr = t();
   connectionModeSelect.disabled = true;
   try {
-    await invoke('set_connection_mode', { mode: connectionModeSelect.value });
-    connectionModeSelect.dataset.current = connectionModeSelect.value;
+    if (next === 'tun') {
+      const status = await invoke('get_status');
+      if (status.tunSupported === false) {
+        throw new Error(tr.tunUnsupported);
+      }
+      if (!status.tunReady) {
+        if (typeof window.confirmTunElevation !== 'function') {
+          throw new Error(tr.tunNeedsAdmin);
+        }
+        const okay = await window.confirmTunElevation();
+        if (!okay) {
+          connectionModeSelect.value = previous;
+          return;
+        }
+        try {
+          await invoke('launch_tun_helper');
+        } catch (error) {
+          const fmt = typeof window.describeEnableError === 'function'
+            ? window.describeEnableError(error)
+            : '';
+          throw new Error(fmt || String(error) || tr.tunNotApplied);
+        }
+      }
+    }
+    await invoke('set_connection_mode', { mode: next });
+    connectionModeSelect.dataset.current = next;
+    connectionModeSelect.value = next;
+    if (typeof window.appReloadStatus === 'function') {
+      await window.appReloadStatus();
+    }
   } catch (error) {
-    connectionModeSelect.value = previous;
-    reportError(String(error) || t().settingsLoadFailed);
+    const fmt = typeof window.describeEnableError === 'function'
+      ? window.describeEnableError(error)
+      : '';
+    reportError(fmt || String(error) || tr.settingsLoadFailed);
+    try {
+      const status = await invoke('get_status');
+      const mode = status.connectionMode || previous;
+      connectionModeSelect.value = mode;
+      connectionModeSelect.dataset.current = mode;
+      if (typeof window.appReloadStatus === 'function') {
+        await window.appReloadStatus();
+      }
+    } catch (_) {
+      connectionModeSelect.value = previous;
+    }
   } finally {
     connectionModeSelect.disabled = false;
   }

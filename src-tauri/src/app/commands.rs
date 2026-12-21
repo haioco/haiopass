@@ -142,7 +142,7 @@ pub async fn enable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Va
         }
         if let Some(s) = proxy.as_mut() {
             s.set_domains(domains.clone()).await;
-            s.set_bypass_domains(bypass_domains).await;
+            s.set_bypass_domains(bypass_domains.clone()).await;
             s.start().await.map_err(|e| e.to_string())?;
         }
     }
@@ -150,8 +150,8 @@ pub async fn enable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Va
     // 3b. Start the loopback SOCKS5 listener. Browsers use the PAC above, but
     // PAC/system proxy settings cannot carry UDP; applications that speak
     // SOCKS5 use this endpoint for both TCP and UDP.
+    let gaming_mode = { state.config.read().await.get().gaming_mode };
     {
-        let gaming_mode = { state.config.read().await.get().gaming_mode };
         proxy::socks5::set_gaming_mode(gaming_mode);
         let mut socks5 = state.socks5.write().await;
         if socks5.is_none() {
@@ -168,35 +168,26 @@ pub async fn enable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Va
     //     but no OS proxy takeover and no app-preset env files — the whole
     //     system is already routed. On failure roll everything down loudly,
     //     exactly like an OS-proxy takeover failure.
-    if tun_mode && state.tun.read().await.is_none() {
-        let router = {
-            let proxy = state.proxy.read().await;
-            proxy.as_ref().map(|s| s.router())
-        };
-        let gate_hint = {
+    if tun_mode && !state.tun.is_active() {
+        let (gate_config, gate_hint) = {
             let config = state.config.read().await;
-            config
-                .get()
-                .gate_config
-                .as_ref()
-                .map(|g| g.server.clone())
+            let s = config.get();
+            (
+                s.gate_config.clone(),
+                s.gate_config.as_ref().map(|g| g.server.clone()),
+            )
         };
-        let shared_gate = state.tunnel.read().await.shared_config();
-        let started = match router {
-            Some(router) => {
-                crate::tun::TunService::start(router, shared_gate, gate_hint).await
-            }
-            None => Err("local proxy is not running".to_string()),
+        let params = crate::tun::controller::TunStartParams {
+            gate: gate_config,
+            server_hint: gate_hint,
+            domains: domains.clone(),
+            bypass_domains: bypass_domains.clone(),
+            gaming_mode,
         };
-        match started {
-            Ok(service) => {
-                *state.tun.write().await = Some(service);
-            }
-            Err(e) => {
-                tracing::error!("TUN mode start failed, rolling back: {}", e);
-                let _ = disable_inner(&app_handle, state.inner()).await;
-                return Err(tun_failure(e));
-            }
+        if let Err(e) = state.tun.start(params).await {
+            tracing::error!("TUN mode start failed, rolling back: {}", e);
+            let _ = disable_inner(&app_handle, state.inner()).await;
+            return Err(tun_failure(e));
         }
     }
 
@@ -369,13 +360,8 @@ async fn disable_inner(
     // the gate config is still live (engine-owned sockets may still be
     // draining) and before anything else takes the machine's networking
     // down. Best-effort — a restore hiccup must not block teardown.
-    {
-        let mut tun = state.tun.write().await;
-        if let Some(mut service) = tun.take() {
-            if let Err(e) = service.stop().await {
-                tracing::warn!("TUN stop/restore failed (continuing teardown): {}", e);
-            }
-        }
+    if let Err(e) = state.tun.stop().await {
+        tracing::warn!("TUN stop/restore failed (continuing teardown): {}", e);
     }
 
     // Stop the local proxy
@@ -439,14 +425,24 @@ pub async fn get_status(
     // Whether the PAC/registry/gsettings takeover is actually in place. The UI
     // must not report «Connected» when this is false while the user is enabled.
     let os_proxy_applied = state.os_proxy.read().await.is_applied();
-    let tun_active = state.tun.read().await.is_some();
+    let tun_status = state.tun.status();
+    let is_elevated = crate::tun::readiness::is_elevated();
+    let cap_net_admin = crate::tun::readiness::cap_net_admin();
+    let tun_supported = crate::tun::readiness::tun_supported();
+    let tun_ready = tun_supported && (tun_status.connected || is_elevated);
     let config = state.config.read().await;
     let s = config.get();
     Ok(serde_json::json!({
         "enabled": s.enabled,
         "osProxyApplied": os_proxy_applied,
         "connectionMode": s.connection_mode.as_str(),
-        "tunActive": tun_active,
+        "tunActive": tun_status.active,
+        "tunHelper": tun_status.connected,
+        "tunReady": tun_ready,
+        "tunSupported": tun_supported,
+        "isElevated": is_elevated,
+        "capNetAdmin": cap_net_admin,
+        "tunError": tun_status.last_error,
         "domainCount": s.cached_domains.len(),
         "bypassCount": s.bypass_domains.len(),
         "proxyPort": s.proxy_port,
@@ -475,6 +471,22 @@ pub async fn get_status(
             "platform": cert.platform,
             "keyringPersistent": state.device.is_persistent(),
         })),
+    }))
+}
+
+/// Traffic carried by this session (bytes sent to / received from the
+/// destination), summed across the HTTP proxy, SOCKS5 and TUN relays. The UI
+/// polls it once a second and derives the current bandwidth from the deltas.
+#[tauri::command]
+pub async fn get_traffic_stats(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+) -> Result<serde_json::Value, String> {
+    let (sent, recv) = crate::traffic::snapshot();
+    let enabled = state.config.read().await.get().enabled;
+    Ok(serde_json::json!({
+        "sentBytes": sent,
+        "recvBytes": recv,
+        "enabled": enabled,
     }))
 }
 
@@ -937,6 +949,7 @@ pub async fn connect_gate(
         let gate = state.tunnel.read().await;
         gate.set(tc).await;
     }
+    sync_tun_helper_policy(state.inner()).await;
 
     let running = {
         let gate = state.tunnel.read().await;
@@ -1085,6 +1098,7 @@ pub async fn set_gaming_mode(
         config.save().map_err(|e| e.to_string())?;
     }
     proxy::socks5::set_gaming_mode(enabled);
+    sync_tun_helper_policy(state.inner()).await;
     Ok(serde_json::json!({ "success": true, "gamingMode": enabled }))
 }
 
@@ -2227,6 +2241,10 @@ pub async fn quit_and_restore(
 }
 
 pub async fn quit_and_cleanup(state: std::sync::Arc<AppState>) -> Result<(), String> {
+    // Tear the tunnel down (and restore routes/DNS) before anything else so
+    // the helper can never outlive the GUI with the OS rerouted.
+    state.tun.shutdown().await;
+
     let mut os_proxy = state.os_proxy.write().await;
     os_proxy.restore().await.map_err(|e| e.to_string())?;
 
@@ -2250,6 +2268,44 @@ async fn sync_bypass_routes(state: &std::sync::Arc<AppState>, domains: &[String]
     if let Some(server) = proxy.as_ref() {
         server.set_bypass_domains(domains.to_vec()).await;
     }
+    drop(proxy);
+    sync_tun_helper_policy(state).await;
+}
+
+/// Push the live policy (domains, bypass list, gaming mode, gate credentials)
+/// to the privileged TUN helper so refreshes and config changes apply while
+/// the tunnel is up. A no-op when no helper is running.
+pub async fn sync_tun_helper_policy(state: &AppState) {
+    if !state.tun.is_connected() {
+        return;
+    }
+    let (domains, bypass_domains, gaming_mode, gate) = {
+        let config = state.config.read().await;
+        let s = config.get();
+        (
+            s.cached_domains.clone(),
+            s.bypass_domains.clone(),
+            s.gaming_mode,
+            s.gate_config.clone(),
+        )
+    };
+    state
+        .tun
+        .update_policy(domains, bypass_domains, gaming_mode, gate)
+        .await;
+}
+
+/// Start (or reuse) the privileged TUN helper process. On Linux without
+/// administrator privileges this raises the system pkexec prompt; the UI
+/// calls it only after its own confirmation modal so the user knows why.
+/// The GUI itself never gains privileges, and the helper is only needed
+/// when tunnel mode is used.
+#[tauri::command]
+pub async fn launch_tun_helper(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+) -> Result<serde_json::Value, String> {
+    state.tun.ensure_helper().await.map_err(tun_failure)?;
+    Ok(serde_json::json!({ "success": true }))
 }
 
 fn write_sentinel() -> std::io::Result<()> {
@@ -2425,6 +2481,8 @@ pub async fn refresh_domains_inner(state: std::sync::Arc<AppState>, app_handle: 
                 let _ = config.save();
                 (previous.len(), added, removed)
             };
+
+            sync_tun_helper_policy(&state).await;
 
             let _ = app_handle.emit(
                 "domains:updated",

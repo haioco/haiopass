@@ -23,6 +23,19 @@ const errorMsg = $('errorMsg');
 const errorText = $('errorText');
 const errorClose = $('errorClose');
 const consentModal = $('consentModal');
+const elevateModal = $('elevateModal');
+const elevateConfirm = $('elevateConfirm');
+const elevateCancel = $('elevateCancel');
+const modeProxyBtn = $('modeProxyBtn');
+const modeTunBtn = $('modeTunBtn');
+const modeHint = $('modeHint');
+const connectionModeSelect = $('connectionModeSelect');
+const trafficRow = $('trafficRow');
+const trafficUp = $('trafficUp');
+const trafficDown = $('trafficDown');
+const trafficTotal = $('trafficTotal');
+const trafficUpItem = $('trafficUpItem');
+const trafficDownItem = $('trafficDownItem');
 const overlay = $('overlay');
 const overlayMsg = $('overlayMsg');
 const connStatus = $('connStatus');
@@ -396,6 +409,9 @@ function describeEnableError(error) {
   if (raw.includes(TUN_FAILURE_CODE)) {
     const t = translations[currentLang];
     const detail = raw.split(`${TUN_FAILURE_CODE}:`)[1]?.trim() || '';
+    if (/cancel|denied|dismissed|not authorized/i.test(detail)) {
+      return t.tunElevationCancelled;
+    }
     if (/root|privilege|admin|permission|not permitted|operation not permitted/i.test(detail)) {
       return detail ? `${t.tunNeedsAdmin} (${detail})` : t.tunNeedsAdmin;
     }
@@ -408,6 +424,8 @@ function describeEnableError(error) {
   if (/-1743|not authorized|automation/i.test(detail)) return t.osProxyAutomationBlocked;
   return detail ? `${t.osProxyNotApplied} (${detail})` : t.osProxyNotApplied;
 }
+
+window.describeEnableError = describeEnableError;
 
 function setConn(state, text) {
   connState = state;
@@ -537,6 +555,10 @@ window.appRefreshHomeCard = refreshHomeCard;
 window.appHasConfig = false;
 
 // Used by the invite success panel after an enrollment.
+window.appReloadStatus = async () => {
+  await loadStatus();
+};
+
 window.appEnableProxy = async () => {
   const res = await invoke('enable_proxy');
   if (!res || !res.success) {
@@ -554,6 +576,221 @@ function domainCountText(data) {
   return `${Number(data.domainCount).toLocaleString()} ${suffix}`;
 }
 
+/* ------------------------------------------------------------------ */
+/* Connection mode (Proxy <-> Tunnel) + privileged helper elevation    */
+/* ------------------------------------------------------------------ */
+
+let elevateResolver = null;
+let elevatePreviousFocus = null;
+
+function settleElevation(value) {
+  if (!elevateModal) {
+    const resolve = elevateResolver;
+    elevateResolver = null;
+    if (resolve) resolve(value);
+    return;
+  }
+  elevateModal.classList.add('hidden');
+  const resolve = elevateResolver;
+  elevateResolver = null;
+  if (elevatePreviousFocus && typeof elevatePreviousFocus.focus === 'function') {
+    elevatePreviousFocus.focus();
+  }
+  elevatePreviousFocus = null;
+  if (resolve) resolve(value);
+}
+
+// Resolves true when the user confirms the admin restart prompt. The actual
+// password prompt is the OS polkit dialog raised by `launch_tun_helper`.
+window.confirmTunElevation = () => new Promise((resolve) => {
+  if (!elevateModal) {
+    resolve(false);
+    return;
+  }
+  if (elevateResolver) {
+    const previous = elevateResolver;
+    elevateResolver = null;
+    previous(false);
+  }
+  elevatePreviousFocus = document.activeElement;
+  elevateResolver = resolve;
+  elevateModal.classList.remove('hidden');
+  elevateConfirm?.focus();
+});
+
+elevateConfirm?.addEventListener('click', () => settleElevation(true));
+elevateCancel?.addEventListener('click', () => settleElevation(false));
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && elevateResolver) {
+    event.preventDefault();
+    settleElevation(false);
+  }
+});
+
+/* Live traffic / bandwidth meter: polls the backend byte counters once a
+ * second while connected and shows the rate plus the session total. */
+let trafficTimer = null;
+let trafficPrev = null;
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let value = n / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
+}
+
+function stopTrafficPolling() {
+  if (trafficTimer) {
+    clearInterval(trafficTimer);
+    trafficTimer = null;
+  }
+  trafficPrev = null;
+  trafficRow?.classList.add('hidden');
+}
+
+function renderTraffic(stats) {
+  if (!trafficRow || !stats) return;
+  const t = translations[currentLang];
+  const now = performance.now();
+  const sent = Number(stats.sentBytes) || 0;
+  const recv = Number(stats.recvBytes) || 0;
+  let upRate = 0;
+  let downRate = 0;
+  if (trafficPrev) {
+    const dt = Math.max((now - trafficPrev.at) / 1000, 0.001);
+    // A decrease means the process/counters restarted: re-baseline.
+    upRate = Math.max(sent - trafficPrev.sent, 0) / dt;
+    downRate = Math.max(recv - trafficPrev.recv, 0) / dt;
+  }
+  trafficPrev = { sent, recv, at: now };
+  if (trafficUp) trafficUp.textContent = `${formatBytes(upRate)}/s`;
+  if (trafficDown) trafficDown.textContent = `${formatBytes(downRate)}/s`;
+  if (trafficTotal) trafficTotal.textContent = `${t.trafficTotal}: ${formatBytes(sent + recv)}`;
+  if (trafficUpItem) trafficUpItem.title = t.trafficSent;
+  if (trafficDownItem) trafficDownItem.title = t.trafficRecv;
+  trafficRow.classList.remove('hidden');
+}
+
+function startTrafficPolling() {
+  if (trafficTimer) return;
+  const poll = async () => {
+    try {
+      const stats = await invoke('get_traffic_stats');
+      renderTraffic(stats);
+    } catch (_) {
+      /* connection going down; the next status update stops polling */
+    }
+  };
+  poll();
+  trafficTimer = setInterval(poll, 1000);
+}
+
+function renderConnectionMode(data) {
+  const t = translations[currentLang];
+  const mode = data?.connectionMode === 'tun' ? 'tun' : 'proxy';
+  const tunSupported = data?.tunSupported !== false;
+  const tunReady = Boolean(data?.tunReady);
+  const tunActive = Boolean(data?.tunActive);
+  const enabled = Boolean(data?.enabled);
+
+  modeProxyBtn?.classList.toggle('active', mode === 'proxy');
+  modeTunBtn?.classList.toggle('active', mode === 'tun');
+  modeProxyBtn?.setAttribute('aria-pressed', mode === 'proxy' ? 'true' : 'false');
+  modeTunBtn?.setAttribute('aria-pressed', mode === 'tun' ? 'true' : 'false');
+
+  if (connectionModeSelect) {
+    if (connectionModeSelect.value !== mode) connectionModeSelect.value = mode;
+    connectionModeSelect.dataset.current = mode;
+  }
+
+  let hint = '';
+  if (mode === 'tun') {
+    if (!tunSupported) hint = t.tunUnsupported;
+    else if (tunActive) hint = t.transportTun;
+    else if (enabled) hint = t.tunNotApplied;
+    else if (!tunReady) hint = t.tunNeedsAdminShort;
+    else hint = t.tunReadyHint;
+  } else if (enabled && data?.osProxyApplied !== false) {
+    hint = t.transportProxy;
+  }
+  if (modeHint) {
+    modeHint.textContent = hint;
+    modeHint.classList.toggle('hidden', !hint);
+  }
+}
+
+async function selectConnectionMode(nextMode) {
+  const t = translations[currentLang];
+  const current = lastStatus?.connectionMode === 'tun' ? 'tun' : 'proxy';
+  const enabled = Boolean(lastStatus?.enabled);
+  const tunActive = Boolean(lastStatus?.tunActive);
+
+  if (nextMode === 'tun' && lastStatus?.tunSupported === false) {
+    showError(t.tunUnsupported);
+    return;
+  }
+
+  showError(null);
+  if (nextMode === 'tun' && !lastStatus?.tunReady) {
+    if (typeof window.confirmTunElevation !== 'function') return;
+    const okay = await window.confirmTunElevation();
+    if (!okay) {
+      renderConnectionMode(lastStatus);
+      return;
+    }
+    setLoading(true, t.tunElevating);
+    try {
+      await invoke('launch_tun_helper');
+    } catch (error) {
+      showError(describeEnableError(error) || t.unknownError);
+      setLoading(false);
+      renderConnectionMode(lastStatus);
+      return;
+    }
+    setLoading(false);
+  }
+
+  if (nextMode === current) {
+    // Retry path: tunnel selected but the helper/TUN had gone down.
+    if (nextMode === 'tun' && enabled && !tunActive) {
+      setLoading(true, t.enabling);
+      try {
+        const res = await invoke('enable_proxy');
+        if (!res || !res.success) {
+          showError(describeEnableError(res?.error) || t.unknownError);
+        }
+      } catch (error) {
+        showError(describeEnableError(error) || t.unknownError);
+      } finally {
+        setLoading(false);
+      }
+      await loadStatus();
+    } else {
+      renderConnectionMode(lastStatus);
+    }
+    return;
+  }
+
+  setLoading(true, t.reloading || t.enabling || '');
+  try {
+    await invoke('set_connection_mode', { mode: nextMode });
+  } catch (error) {
+    showError(describeEnableError(error) || t.unknownError);
+  } finally {
+    setLoading(false);
+  }
+  await loadStatus();
+}
+
+modeProxyBtn?.addEventListener('click', () => selectConnectionMode('proxy'));
+modeTunBtn?.addEventListener('click', () => selectConnectionMode('tun'));
+
 function applyStatusLabels(data, skipHealth = false) {
   const t = translations[currentLang];
   const enabled = Boolean(data.enabled);
@@ -563,9 +800,11 @@ function applyStatusLabels(data, skipHealth = false) {
   statusBadge.classList.toggle('on', enabled);
   toggleTitle.textContent = needsProxyConsent
     ? t.consentNeeded
-    : enabled
-      ? t.proxyActive
-      : t.proxyDisabled;
+    : enabled && data.connectionMode === 'tun' && data.tunActive !== false
+      ? t.tunActiveTitle
+      : enabled
+        ? t.proxyActive
+        : t.proxyDisabled;
   domainCount.textContent = domainCountText(data);
   statDomains.textContent = data.domainCount
     ? Number(data.domainCount).toLocaleString()
@@ -590,6 +829,9 @@ function applyStatusLabels(data, skipHealth = false) {
   syncPortalActiveConfig();
   renderActiveConfigBadge(data);
   renderDeviceSettings(data);
+  renderConnectionMode(data);
+  if (enabled) startTrafficPolling();
+  else stopTrafficPolling();
 
   if (needsProxyConsent) {
     // The tunnel may be running, but without OS-proxy consent browser
@@ -1073,6 +1315,31 @@ toggle.addEventListener('change', async () => {
   showError(null);
   lastVerifiedConnectionState = null;
   resetDialBaseline();
+
+  if (toggle.checked && lastStatus?.connectionMode === 'tun' && !lastStatus?.tunReady) {
+    if (typeof window.confirmTunElevation !== 'function') {
+      toggle.checked = false;
+      renderConnectionMode(lastStatus);
+      return;
+    }
+    const okay = await window.confirmTunElevation();
+    if (!okay) {
+      toggle.checked = false;
+      renderConnectionMode(lastStatus);
+      return;
+    }
+    setLoading(true, t.tunElevating);
+    try {
+      await invoke('launch_tun_helper');
+    } catch (error) {
+      showError(describeEnableError(error) || t.unknownError);
+      toggle.checked = false;
+      setLoading(false);
+      renderConnectionMode(lastStatus);
+      return;
+    }
+  }
+
   setLoading(true, toggle.checked ? t.enabling : t.disabling);
 
   const port = Number.parseInt(portInput.value, 10) || 11032;

@@ -14,6 +14,7 @@ pub mod webview_check;
 pub mod portal;
 pub mod device;
 pub mod netfix;
+pub mod traffic;
 pub mod tun;
 
 use std::sync::Arc;
@@ -26,10 +27,11 @@ pub struct AppState {
     pub proxy: Arc<RwLock<Option<proxy::server::ProxyServer>>>,
     /// Loopback SOCKS5 listener used for UDP-capable applications.
     pub socks5: Arc<RwLock<Option<proxy::socks5::Socks5Server>>>,
-    /// TUN-mode engine (Linux beta). Present only while connection mode is
-    /// `tun` and the connection is enabled; the loopback listeners above
-    /// still run in tun mode for per-app launches.
-    pub tun: Arc<RwLock<Option<tun::TunService>>>,
+    /// Controller for the privileged TUN helper (Linux beta). The GUI stays
+    /// unprivileged; the helper process owns the TUN device, routing and DNS
+    /// while connection mode is `tun` and the connection is enabled. The
+    /// loopback listeners above still run in tun mode for per-app launches.
+    pub tun: Arc<tun::controller::TunController>,
     pub tunnel: Arc<RwLock<gate::manager::TunnelManager>>,
     pub domains: Arc<RwLock<domains::store::DomainStore>>,
     pub os_proxy: Arc<RwLock<osproxy::OsProxy>>,
@@ -45,6 +47,13 @@ pub struct AppState {
 }
 
 pub fn run() {
+    // Privileged TUN helper mode: same executable, spawned by the GUI via
+    // pkexec. Must run before Tauri/tracing/single-instance are initialised.
+    if std::env::args().nth(1).as_deref() == Some(tun::HELPER_ARG) {
+        let socket = std::env::args().nth(2).unwrap_or_default();
+        let config_dir = std::env::args().nth(3).unwrap_or_default();
+        tun::run_helper_cli(socket, config_dir);
+    }
     eprintln!("[HaioBypass] Starting application...");
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -71,8 +80,12 @@ pub fn run() {
                 .output();
             // Remove stale QUIC block rule from previous session
             let _ = osproxy::quic::unblock();
-            // Restore routing if a TUN-mode session died with the process
-            let _ = tun::cleanup_stale_routes();
+            // Restore routing if a TUN-mode session died with the process.
+            // Only possible when this process is privileged; otherwise the
+            // next privileged helper start cleans up after the crashed one.
+            if tun::readiness::is_elevated() {
+                let _ = tun::cleanup_stale_routes();
+            }
         }
         prev_hook(info);
     }));
@@ -137,14 +150,17 @@ pub fn run() {
         // Remove stale QUIC block rule left by the crashed session
         let _ = osproxy::quic::unblock();
         // Restore routing if a TUN-mode session died with the process
-        let _ = tun::cleanup_stale_routes();
+        // (requires privileges; the helper also cleans up on its next start)
+        if tun::readiness::is_elevated() {
+            let _ = tun::cleanup_stale_routes();
+        }
     }
 
     let state = Arc::new(AppState {
         config: Arc::new(RwLock::new(config)),
         proxy: Arc::new(RwLock::new(None)),
         socks5: Arc::new(RwLock::new(None)),
-        tun: Arc::new(RwLock::new(None)),
+        tun: Arc::new(tun::controller::TunController::new()),
         tunnel: Arc::new(RwLock::new(gate::manager::TunnelManager::new())),
         domains: Arc::new(RwLock::new(domains::store::DomainStore::new())),
         os_proxy: Arc::new(RwLock::new(osproxy::OsProxy::new())),
@@ -198,6 +214,8 @@ pub fn run() {
             app::commands::set_quic_block,
             app::commands::set_gaming_mode,
             app::commands::set_connection_mode,
+            app::commands::launch_tun_helper,
+            app::commands::get_traffic_stats,
             app::commands::launch_app,
             app::commands::list_per_app,
             app::commands::add_per_app,
@@ -258,11 +276,25 @@ pub fn run() {
             let portal_state = state.clone();
             let enable_state = state.clone();
             tauri::async_runtime::spawn(async move {
-                let config = enable_state.config.read().await;
-                let enabled = config.get().enabled;
-                drop(config);
+                let (enabled, mode) = {
+                    let config = enable_state.config.read().await;
+                    (config.get().enabled, config.get().connection_mode)
+                };
                 if enabled {
-                    let _ = crate::app::commands::enable_proxy(enable_handle).await;
+                    if matches!(mode, config::ConnectionMode::Tun)
+                        && !crate::tun::readiness::is_elevated()
+                    {
+                        // Tunnel was active when the app last quit, but the
+                        // GUI is unprivileged now: the privileged helper must
+                        // be authorized by the user from the UI. Mark the
+                        // connection off so the home screen offers Connect
+                        // (and its admin prompt) instead of a false ON.
+                        let mut config = enable_state.config.write().await;
+                        config.get_mut().enabled = false;
+                        let _ = config.save();
+                    } else {
+                        let _ = crate::app::commands::enable_proxy(enable_handle).await;
+                    }
                 }
             });
 

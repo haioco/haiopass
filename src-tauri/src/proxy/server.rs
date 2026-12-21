@@ -431,6 +431,8 @@ where
 
     match result {
         Ok(Ok((up, down))) => {
+            crate::traffic::add_sent(up);
+            crate::traffic::add_recv(down);
             tracing::debug!("{} done (up={} down={})", label, up, down);
         }
         Ok(Err(e)) => {

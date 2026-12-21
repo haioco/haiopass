@@ -340,6 +340,7 @@ pub async fn portal_apply_config(
             let gate = state.tunnel.read().await;
             gate.set(tc).await;
         }
+        crate::app::commands::sync_tun_helper_policy(state.inner()).await;
     }
 
     Ok(serde_json::json!({
@@ -443,6 +444,8 @@ async fn apply_enrollment(
     if enabled {
         let gate = state.tunnel.read().await;
         gate.set(gate_config).await;
+        drop(gate);
+        crate::app::commands::sync_tun_helper_policy(state).await;
     }
     Ok(())
 }

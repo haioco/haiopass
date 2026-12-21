@@ -6,10 +6,13 @@
 //! - default → `dev haio0` (everything enters the TUN device; point-to-point,
 //!   so no gateway — `via <TUN_ADDR>` is rejected because that is the
 //!   device's own subnet gateway)
-//! - `/etc/resolv.conf` is replaced (backup kept in the saved state) with
-//!   `nameserver <TUN_ADDR>` so stub-resolver apps (127.0.0.53 on lo, which
-//!   the local route would never send into the TUN) get fake IPs / forwarded
-//!   answers from this engine
+//! - DNS is captured without persistent OS edits: when /etc/resolv.conf
+//!   points at the systemd-resolved stub (127.0.0.53) the helper registers
+//!   `TUN_ADDR` as the `haio0` "~." DNS server through `resolvectl` (runtime
+//!   only — systemd-resolved forgets it when the link disappears or the
+//!   machine reboots). Only on systems without that stub resolver does it
+//!   fall back to replacing /etc/resolv.conf (original kept in the saved
+//!   state for exact restoration).
 //! - table 100 holds the *original* default, reached by the engine's own
 //!   outbound sockets, which carry fwmark 1 (`ip rule fwmark 1 → table 100`)
 //! - a /32 exception for the gate server IP via the original gateway keeps
@@ -52,6 +55,10 @@ pub struct SavedRoutes {
     pub resolv_symlink_target: Option<PathBuf>,
     #[serde(default)]
     pub resolv_backup: Option<String>,
+    /// Name of the interface configured in systemd-resolved (runtime only)
+    /// when the resolved path was used instead of editing /etc/resolv.conf.
+    #[serde(default)]
+    pub resolved_link: Option<String>,
 }
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";
@@ -135,6 +142,84 @@ pub fn resolv_conf_server() -> Option<Ipv4Addr> {
         .or_else(|| first_nameserver(RESOLV_CONF, false))
 }
 
+/// True when the contents of /etc/resolv.conf point at systemd-resolved's
+/// local stub (127.0.0.53). In that setup every app query goes through
+/// systemd-resolved, so registering our DNS on `haio0` there captures it
+/// without touching the file at all.
+pub fn has_stub_nameserver(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.trim()
+            .strip_prefix("nameserver")
+            .map(|rest| rest.trim().split_whitespace().next() == Some("127.0.0.53"))
+            .unwrap_or(false)
+    })
+}
+
+fn resolv_conf_uses_stub() -> bool {
+    std::fs::read_to_string(RESOLV_CONF)
+        .map(|text| has_stub_nameserver(&text))
+        .unwrap_or(false)
+}
+
+fn run_resolvectl(args: &[&str]) -> Result<String, String> {
+    let output = Command::new("resolvectl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run `resolvectl`: {e}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("`resolvectl {}` failed ({})", args.join(" "), output.status)
+        } else {
+            format!("`resolvectl {}`: {}", args.join(" "), stderr)
+        })
+    }
+}
+
+/// Register our DNS server on the TUN link in systemd-resolved (runtime
+/// state). Returns false (leaving the caller to use the resolv.conf
+/// fallback) when the stub is not in use or resolvectl did not take.
+fn takeover_resolved(saved: &mut SavedRoutes) -> bool {
+    if !resolv_conf_uses_stub() {
+        return false;
+    }
+    let dns = TUN_ADDR.to_string();
+    for attempt in 0..5 {
+        let ok = run_resolvectl(&["dns", TUN_NAME, &dns]).is_ok()
+            && run_resolvectl(&["domain", TUN_NAME, "~."]).is_ok()
+            && run_resolvectl(&["default-route", TUN_NAME, "yes"]).is_ok();
+        if ok {
+            let _ = run_resolvectl(&["flush-caches"]);
+            saved.resolved_link = Some(TUN_NAME.to_string());
+            return true;
+        }
+        let _ = run_resolvectl(&["revert", TUN_NAME]);
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+    false
+}
+
+fn restore_resolved(saved: &SavedRoutes) {
+    if let Some(link) = &saved.resolved_link {
+        if let Err(e) = run_resolvectl(&["revert", link]) {
+            tracing::warn!("TUN: resolvectl revert {} failed: {}", link, e);
+        }
+        let _ = run_resolvectl(&["flush-caches"]);
+    }
+}
+
+fn restore_dns(saved: &SavedRoutes) {
+    if saved.resolved_link.is_some() {
+        restore_resolved(saved);
+    } else if let Err(e) = restore_resolv(saved) {
+        tracing::warn!("TUN: failed to restore {RESOLV_CONF}: {e}");
+    }
+}
+
 /// Point /etc/resolv.conf at the TUN gateway so app DNS enters the engine.
 /// Records the original (symlink target or file contents) in `saved` for
 /// exact restoration; read-before-touch, so a failure changes nothing.
@@ -198,6 +283,7 @@ pub fn apply(gate_ip: Option<Ipv4Addr>) -> Result<SavedRoutes, String> {
         resolv_replaced: false,
         resolv_symlink_target: None,
         resolv_backup: None,
+        resolved_link: None,
     };
 
     let attempt = apply_inner(&mut saved, gateway, &device, gate_ip);
@@ -226,11 +312,7 @@ fn apply_inner(
     device: &str,
     gate_ip: Option<Ipv4Addr>,
 ) -> Result<(), String> {
-    // 0. DNS takeover first (see module docs): app queries must reach the
-    // engine instead of the loopback stub.
-    takeover_resolv(saved)?;
-
-    // 0b. Configure the device. The tun crate only applies its
+    // 0a. Configure the device. The tun crate only applies its
     // Configuration (address/netmask/up/mtu) when ensure_root_privileges
     // is true — we set it false to avoid its process exit when unprivileged
     // — so do it with `ip` here. The device vanishes when its fd closes,
@@ -238,6 +320,14 @@ fn apply_inner(
     run_ip(&["addr", "replace", &format!("{TUN_DEVICE_ADDR}/30"), "dev", TUN_NAME])?;
     run_ip(&["link", "set", "dev", TUN_NAME, "mtu", "1500"])?;
     run_ip(&["link", "set", "dev", TUN_NAME, "up"])?;
+
+    // 0b. DNS takeover (see module docs): app queries must reach the engine
+    // instead of the loopback stub. Prefer systemd-resolved's runtime link
+    // config; fall back to the /etc/resolv.conf file only when the stub is
+    // not in use. Runs after the link is up so resolved already knows haio0.
+    if !takeover_resolved(saved) {
+        takeover_resolv(saved)?;
+    }
     // 1. Gate exception first: tunnel sockets must never enter the TUN.
     if let Some(gate_ip) = gate_ip {
         run_ip(&[
@@ -264,24 +354,44 @@ fn apply_inner(
     Ok(())
 }
 
+fn default_matches(gateway: Ipv4Addr, device: &str) -> bool {
+    let gw = gateway.to_string();
+    match run_ip(&["route", "show", "default"]) {
+        Ok(out) => out.lines().any(|line| {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.first().copied() != Some("default") {
+                return false;
+            }
+            let via = tokens.windows(2).find(|w| w[0] == "via").map(|w| w[1]);
+            let dev = tokens.windows(2).find(|w| w[0] == "dev").map(|w| w[1]);
+            via == Some(gw.as_str()) && dev == Some(device)
+        }),
+        Err(_) => false,
+    }
+}
+
 fn restore_inner(saved: &SavedRoutes) {
+    // DNS first: stop pointing apps at the TUN gateway before the routes go
+    // away, so no query is sent into a dead default route.
+    restore_dns(saved);
     run_ip_quiet(&["rule", "del", "fwmark", &MARK.to_string(), "lookup", &TABLE.to_string()]);
     run_ip_quiet(&["route", "flush", "table", &TABLE.to_string()]);
+    // Remove the point-to-point default we installed into the TUN.
+    run_ip_quiet(&["route", "del", "default", "dev", TUN_NAME]);
     if let (Some(gateway), Some(device)) = (saved.gateway, saved.device.as_deref()) {
-        // Bound to the TUN device → put the original default back.
-        run_ip_quiet(&[
-            "route", "replace", "default",
-            "via", &gateway.to_string(),
-            "dev", device,
-        ]);
-    } else {
-        run_ip_quiet(&["route", "del", "default", "dev", TUN_NAME]);
+        // NetworkManager-style defaults usually carry a metric, so our
+        // `route replace default dev haio0` added a second default instead
+        // of replacing the original one; only re-add when it is really gone.
+        if !default_matches(gateway, device) {
+            run_ip_quiet(&[
+                "route", "replace", "default",
+                "via", &gateway.to_string(),
+                "dev", device,
+            ]);
+        }
     }
     if let Some(gate_ip) = saved.gate_ip {
         run_ip_quiet(&["route", "del", &format!("{gate_ip}/32")]);
-    }
-    if let Err(e) = restore_resolv(saved) {
-        tracing::warn!("TUN: failed to restore {RESOLV_CONF}: {e}");
     }
 }
 
@@ -292,22 +402,50 @@ pub fn restore(saved: &SavedRoutes) -> Result<(), String> {
     Ok(())
 }
 
-/// Best-effort cleanup after a crash (called from the sentinel paths in
-/// `lib.rs`). Uses the persisted saved-routes file when present; otherwise
-/// just removes our rule/table and any default pointing into `haio0`
-/// (leaving the machine without a default route is recoverable by the
-/// network manager, a default into a dead TUN device is not).
+/// True when our fwmark rule is still installed.
+fn rule_present() -> bool {
+    match run_ip(&["rule", "show"]) {
+        Ok(out) => out.lines().any(|l| {
+            l.contains(&format!("lookup {TABLE}"))
+                && (l.contains(&format!("fwmark 0x{MARK:x} "))
+                    || l.contains(&format!("fwmark {MARK} ")))
+        }),
+        Err(_) => false,
+    }
+}
+
+/// Best-effort cleanup after a crash (called by the helper on startup and by
+/// the crash sentinel when the app runs privileged). Uses the persisted
+/// saved-routes file when present; otherwise just removes our rule/table and
+/// any default pointing into `haio0` (leaving the machine without a default
+/// route is recoverable by the network manager, a default into a dead TUN
+/// device is not). The state file is kept when restoration could not be
+/// confirmed (e.g. called without privileges) so a privileged helper can
+/// finish the job later.
 pub fn cleanup_stale() -> Result<(), String> {
+    // A live helper is still holding the TUN device (the kernel removes a
+    // TUN interface as soon as its owning fd closes, so its presence means
+    // the saved routes belong to an active session, not a crash). Never
+    // clobber another running tunnel's routes/DNS.
+    if std::path::Path::new(&format!("/sys/class/net/{TUN_NAME}")).exists() {
+        return Ok(());
+    }
     let path = state_path();
     if let Ok(text) = std::fs::read_to_string(&path) {
         if let Ok(saved) = serde_json::from_str::<SavedRoutes>(&text) {
-            return restore(&saved);
+            restore_inner(&saved);
+            if rule_present() || current_default().1.as_deref() == Some(TUN_NAME) {
+                return Err(
+                    "stale TUN routes remain (administrator privileges are required)".into(),
+                );
+            }
+            let _ = std::fs::remove_file(&path);
+            return Ok(());
         }
     }
     run_ip_quiet(&["rule", "del", "fwmark", &MARK.to_string(), "lookup", &TABLE.to_string()]);
     run_ip_quiet(&["route", "flush", "table", &TABLE.to_string()]);
-    let (gw, dev) = current_default();
-    let _ = gw;
+    let (_, dev) = current_default();
     if dev.as_deref() == Some(TUN_NAME) {
         run_ip_quiet(&["route", "del", "default", "dev", TUN_NAME]);
     }
@@ -332,6 +470,14 @@ mod tests {
         let (gw, dev) = parse_default("default dev eth0 proto static metric 100\n");
         assert_eq!(gw, None);
         assert_eq!(dev.as_deref(), Some("eth0"));
+    }
+
+    #[test]
+    fn detects_stub_nameserver() {
+        assert!(has_stub_nameserver("nameserver 127.0.0.53\noptions edns0\n"));
+        assert!(has_stub_nameserver("# c\n  nameserver   127.0.0.53  \n"));
+        assert!(!has_stub_nameserver("nameserver 8.8.8.8\n"));
+        assert!(!has_stub_nameserver("nameserver 127.0.0.54\n"));
     }
 
     #[test]
