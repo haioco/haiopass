@@ -27,6 +27,9 @@ pub mod proxy;
 pub mod domains;
 #[path = "../../src-tauri/src/netfix.rs"]
 pub mod netfix;
+// Byte counters incremented by the proxy/SOCKS5 relays (see traffic.rs).
+#[path = "../../src-tauri/src/traffic.rs"]
+pub mod traffic;
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
