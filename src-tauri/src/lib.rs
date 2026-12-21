@@ -79,14 +79,25 @@ pub fn run() {
     // identity endpoints to the bypass list. Google then saw the Iranian IP
     // during sign-in and Gemini/Flow answered 403. Remove exactly those two
     // entries once; the user can still add them back manually.
-    if config.get().preset_revision < 2 {
+    // Revision 3: the preset also carried www.google.com (region check) and
+    // the googleusercontent/gstatic/font hosts Gemini/Flow load images
+    // through — same 403 symptom. Strip all six from existing installs.
+    if config.get().preset_revision < 3 {
+        const GOOGLE_AI_TUNNEL_ONLY: [&str; 6] = [
+            "accounts.google.com",
+            "apis.google.com",
+            "www.google.com",
+            "googleusercontent.com",
+            "gstatic.com",
+            "fonts.googleapis.com",
+        ];
         let before = config.get().bypass_domains.len();
         config.get_mut().bypass_domains.retain(|domain| {
-            domain != "accounts.google.com" && domain != "apis.google.com"
+            !GOOGLE_AI_TUNNEL_ONLY.contains(&domain.as_str())
         });
-        config.get_mut().preset_revision = 2;
+        config.get_mut().preset_revision = 3;
         if before != config.get().bypass_domains.len() {
-            tracing::info!("Removed Google identity domains from the direct list");
+            tracing::info!("Removed Google AI tunnel-only domains from the direct list");
         }
         let _ = config.save();
     }

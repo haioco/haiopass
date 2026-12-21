@@ -64,9 +64,12 @@ const onboardingReturnBtn = $('onboardingReturnBtn');
 const LANG_KEY = 'haiobypass:lang';
 
 // Curated Google web domains that are safe to route directly. Identity
-// endpoints (accounts., apis.) are deliberately NOT here: Google ties the
-// sign-in session to the client IP, so routing them direct made Gemini and
-// Flow answer 403 / "not available in your country".
+// endpoints (accounts., apis.) and the hosts Gemini/Flow load through the
+// tunnel (www.google.com country check, googleusercontent/gstatic images)
+// are deliberately NOT here: Google ties the sign-in session and the
+// region check to the client IP, so routing them direct made Gemini and
+// Flow answer 403 / "not available in your country" while the tunnel
+// itself was healthy.
 const GOOGLE_PRESET_DOMAINS = Object.freeze([
   'books.google.com',
   'calendar.google.com',
@@ -74,13 +77,10 @@ const GOOGLE_PRESET_DOMAINS = Object.freeze([
   'doubleclickbygoogle.com',
   'drive.google.com',
   'earth.google.com',
-  'fonts.googleapis.com',
   'google-analytics.com',
   'googleadservices.com',
   'googlesyndication.com',
-  'googleusercontent.com',
   'googletagmanager.com',
-  'gstatic.com',
   'keep.google.com',
   'mail.google.com',
   'maps.google.com',
@@ -90,20 +90,23 @@ const GOOGLE_PRESET_DOMAINS = Object.freeze([
   'sheets.google.com',
   'slides.google.com',
   'translate.google.com',
-  'www.google.com',
 ]);
 // Domains that must travel through the tunnel for Google AI sign-in to work.
-// The "Fix Google AI" action removes them from the direct list (a leftover
-// from older versions that added accounts./apis. automatically).
+// The "Fix Google AI" action removes them from the direct list (leftovers
+// from older presets that added them automatically).
 const GOOGLE_AI_CRITICAL_DOMAINS = Object.freeze([
   'accounts.google.com',
   'apis.google.com',
   'aistudio.google.com',
   'flow.google.com',
+  'fonts.googleapis.com',
   'gemini.google.com',
   'generativelanguage.googleapis.com',
+  'googleusercontent.com',
+  'gstatic.com',
   'labs.google',
   'notebooklm.google.com',
+  'www.google.com',
 ]);
 const VALID_TABS = ['home', 'haiogate', 'bypass', 'settings'];
 const CONN_KEY = {
@@ -1291,8 +1294,9 @@ googlePreset.addEventListener('click', async () => {
   }
 });
 
-// One click undoes the old preset's damage: accounts.google.com and
-// apis.google.com never belong on the direct list when Gemini/Flow must work.
+// One click undoes the old preset's damage: the identity and image hosts
+// in GOOGLE_AI_CRITICAL_DOMAINS never belong on the direct list when
+// Gemini/Flow must work.
 if (googleAiPreset) {
   googleAiPreset.addEventListener('click', async () => {
     const t = translations[currentLang];

@@ -795,7 +795,7 @@ async function submitLogin() {
     setLoginMessage('', false);
     render();
     await loadPending();
-    await loadAll({ silent: true });
+    await loadAll({ silent: true, refreshConfig: true });
 
     const resume = state.resumeAfterLogin;
     state.resumeAfterLogin = null;
@@ -918,6 +918,62 @@ async function loadAll(options = {}) {
     render();
   }
   if (typeof window.appRefreshHomeCard === 'function') window.appRefreshHomeCard();
+  if (options.refreshConfig) {
+    // Fire-and-forget: refreshing the applied config must never block the
+    // account list, and a failure leaves the current config untouched.
+    refreshActiveConfig({ forceAccountId: options.forceAccountId || null });
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Stale-config refresh                                               */
+/* ------------------------------------------------------------------ */
+
+// After renewal the portal account (and its password) can change while the
+// app still sends the previously saved config — manual paste never updates
+// on its own. Re-applying through portal_apply_config fetches fresh
+// credentials and swaps them into a running tunnel in place.
+//
+// Rules: never clobber a manually pasted config silently (notice only);
+// auto-apply only with exactly one eligible account, or when the caller
+// names the account that was just paid for.
+let configRefreshInFlight = false;
+let manualConfigNoticed = false;
+
+async function refreshActiveConfig({ forceAccountId = null } = {}) {
+  if (!state.session.loggedIn || configRefreshInFlight) return;
+  const eligible = state.accounts.filter(
+    (a) => a.category === 'active' && !a.deviceLock
+  );
+
+  let targetId = null;
+  if (forceAccountId && eligible.some((a) => a.id === forceAccountId)) {
+    targetId = forceAccountId;
+  } else if (
+    activeConfigSource === 'haiogate' &&
+    activeConfigAccountId &&
+    !eligible.some((a) => a.id === activeConfigAccountId) &&
+    eligible.length === 1
+  ) {
+    // The applied account was renewed/replaced server-side; exactly one
+    // active replacement exists, so follow it instead of connecting dead.
+    targetId = eligible[0].id;
+  } else if (activeConfigSource !== 'haiogate') {
+    if (!window.appHasConfig && eligible.length === 1) {
+      targetId = eligible[0].id;
+    } else if (window.appHasConfig && eligible.length >= 1 && !manualConfigNoticed) {
+      manualConfigNoticed = true;
+      toast(t('hgManualConfigNotice'));
+    }
+  }
+
+  if (!targetId) return;
+  configRefreshInFlight = true;
+  try {
+    await applyConfig(targetId, null);
+  } finally {
+    configRefreshInFlight = false;
+  }
 }
 
 function handleSessionError(error) {
@@ -1119,7 +1175,13 @@ async function checkPending(options = {}) {
           ? state.accounts.some((a) => a.package === expectedPackage)
           : true;
         render();
-        await loadAll({ silent: true });
+        // The purchase just settled: pull the renewed account's fresh
+        // credentials into the app instead of leaving the old config live.
+        await loadAll({
+          silent: true,
+          refreshConfig: true,
+          forceAccountId: before?.accountId || null,
+        });
         if (!found) {
           toast(t('hgProvisioning'));
         } else {
@@ -2928,7 +2990,7 @@ function applySession(view) {
     if (!wasLoggedIn) {
       // Startup / fresh login: reconcile a purchase that survived a restart.
       loadPending().then(() =>
-        loadAll({ silent: true }).then(() => {
+        loadAll({ silent: true, refreshConfig: true }).then(() => {
           if (state.pending && state.pending.invoiceId) {
             checkPending({ silent: true });
           }
