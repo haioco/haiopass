@@ -3,6 +3,19 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
+## 3.3.2 — 2026-12-21
+
+- **Honest zero-traffic warning:** the tunnel can authenticate while
+  browser/OS traffic never enters it (stale system proxy, another VPN or
+  proxy extension owning the browser) and the app still showed
+  "Connected". If the tunnel is authenticated but no real connection has
+  passed through since this session started (after a 90-second grace
+  period), the status now warns in amber instead of showing Connected.
+- **Antigravity launch preset:** Settings → per-app routing gains a
+  one-click Antigravity chip (Windows/macOS/Linux default paths). The
+  backend already launches it with Chromium proxy flags and
+  close-and-relaunch like other Electron apps.
+
 ## 3.3.1 — 2026-12-21
 
 - **Google preset no longer breaks Gemini/Flow:** the one-click "Google web
