@@ -16,7 +16,7 @@ pub async fn enable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Va
         let config = state.config.read().await;
         config.get().enabled_presets.clone()
     };
-    let (cached, bypass_domains, proxy_consent, block_quic, last_fetch) = {
+    let (cached, bypass_domains, proxy_consent, block_quic, last_fetch, connection_mode) = {
         let config = state.config.read().await;
         let s = config.get();
         (
@@ -25,8 +25,10 @@ pub async fn enable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Va
             s.proxy_consent,
             s.block_quic,
             s.last_fetch,
+            s.connection_mode,
         )
     };
+    let tun_mode = matches!(connection_mode, config::ConnectionMode::Tun);
 
     // Port self-healing: a lingering instance, Hyper-V/WSL reservation or a
     // third-party tool holding 11032 must not kill the session. Only pick a
@@ -161,11 +163,48 @@ pub async fn enable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Va
         }
     }
 
+    // 3c. TUN mode: routes enter the TUN device instead of the OS proxy.
+    //     The loopback listeners above still run (per-app launches use them),
+    //     but no OS proxy takeover and no app-preset env files — the whole
+    //     system is already routed. On failure roll everything down loudly,
+    //     exactly like an OS-proxy takeover failure.
+    if tun_mode && state.tun.read().await.is_none() {
+        let router = {
+            let proxy = state.proxy.read().await;
+            proxy.as_ref().map(|s| s.router())
+        };
+        let gate_hint = {
+            let config = state.config.read().await;
+            config
+                .get()
+                .gate_config
+                .as_ref()
+                .map(|g| g.server.clone())
+        };
+        let shared_gate = state.tunnel.read().await.shared_config();
+        let started = match router {
+            Some(router) => {
+                crate::tun::TunService::start(router, shared_gate, gate_hint).await
+            }
+            None => Err("local proxy is not running".to_string()),
+        };
+        match started {
+            Ok(service) => {
+                *state.tun.write().await = Some(service);
+            }
+            Err(e) => {
+                tracing::error!("TUN mode start failed, rolling back: {}", e);
+                let _ = disable_inner(&app_handle, state.inner()).await;
+                return Err(tun_failure(e));
+            }
+        }
+    }
+
     // 4. Apply OS proxy — only with the user's explicit one-time consent.
     //    The PAC/registry takeover is the system-intrusive part of the
     //    feature; without consent we stay a plain local proxy and ask the
     //    UI to explain what enabling the takeover would do.
-    if proxy_consent {
+    if proxy_consent && !tun_mode {
         let applied = {
             let mut os_proxy = state.os_proxy.write().await;
             match os_proxy.backup().await {
@@ -183,7 +222,7 @@ pub async fn enable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Va
             let _ = disable_inner(&app_handle, state.inner()).await;
             return Err(os_proxy_failure(&e));
         }
-    } else {
+    } else if !tun_mode {
         let _ = app_handle.emit(
             "consent:os-proxy",
             serde_json::json!({
@@ -199,8 +238,9 @@ pub async fn enable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Va
         os_proxy.block_quic();
     }
 
-    // 5. Apply app proxy presets
-    {
+    // 5. Apply app proxy presets (skipped in TUN mode: env files would
+    //    double-proxy traffic the TUN already routes)
+    if !tun_mode {
         let mut app_proxy = state.app_proxy.write().await;
         let proxy_addr = format!("127.0.0.1:{}", http_port);
         app_proxy
@@ -279,6 +319,15 @@ fn os_proxy_failure(e: impl std::fmt::Display) -> String {
     format!("{}: {}", OS_PROXY_FAILURE_CODE, e)
 }
 
+/// Machine-readable prefix for "TUN mode could not be applied" — same
+/// contract as `OS_PROXY_FAILURE_CODE`: the UI shows a localized message
+/// (with an admin/root hint when the detail mentions privileges).
+pub const TUN_FAILURE_CODE: &str = "tun_not_applied";
+
+fn tun_failure(e: impl std::fmt::Display) -> String {
+    format!("{}: {}", TUN_FAILURE_CODE, e)
+}
+
 #[tauri::command]
 pub async fn disable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
     let state = app_handle.state::<std::sync::Arc<AppState>>().inner().clone();
@@ -313,6 +362,19 @@ async fn disable_inner(
         let mut health_handle = state.health_handle.write().await;
         if let Some(handle) = health_handle.take() {
             handle.abort();
+        }
+    }
+
+    // Stop TUN mode FIRST: restoring the original routes must happen while
+    // the gate config is still live (engine-owned sockets may still be
+    // draining) and before anything else takes the machine's networking
+    // down. Best-effort — a restore hiccup must not block teardown.
+    {
+        let mut tun = state.tun.write().await;
+        if let Some(mut service) = tun.take() {
+            if let Err(e) = service.stop().await {
+                tracing::warn!("TUN stop/restore failed (continuing teardown): {}", e);
+            }
         }
     }
 
@@ -377,11 +439,14 @@ pub async fn get_status(
     // Whether the PAC/registry/gsettings takeover is actually in place. The UI
     // must not report «Connected» when this is false while the user is enabled.
     let os_proxy_applied = state.os_proxy.read().await.is_applied();
+    let tun_active = state.tun.read().await.is_some();
     let config = state.config.read().await;
     let s = config.get();
     Ok(serde_json::json!({
         "enabled": s.enabled,
         "osProxyApplied": os_proxy_applied,
+        "connectionMode": s.connection_mode.as_str(),
+        "tunActive": tun_active,
         "domainCount": s.cached_domains.len(),
         "bypassCount": s.bypass_domains.len(),
         "proxyPort": s.proxy_port,
@@ -926,14 +991,19 @@ pub async fn set_proxy_consent(
     state: tauri::State<'_, std::sync::Arc<AppState>>,
     consent: bool,
 ) -> Result<serde_json::Value, String> {
-    let enabled = {
+    let (enabled, tun_mode) = {
         let mut config = state.config.write().await;
         config.get_mut().proxy_consent = consent;
         let _ = config.save();
-        config.get().enabled
+        (
+            config.get().enabled,
+            matches!(config.get().connection_mode, config::ConnectionMode::Tun),
+        )
     };
 
-    if consent && enabled {
+    // TUN mode needs no OS proxy takeover; granting consent there is a
+    // no-op (persisted only) rather than a registry/gsettings change.
+    if consent && enabled && !tun_mode {
         let http_port = {
             let config = state.config.read().await;
             config.get().http_proxy_port
@@ -1016,6 +1086,43 @@ pub async fn set_gaming_mode(
     }
     proxy::socks5::set_gaming_mode(enabled);
     Ok(serde_json::json!({ "success": true, "gamingMode": enabled }))
+}
+
+/// Switch between proxy mode (system proxy / PAC) and TUN mode (whole-system
+/// routing through a TUN device — Linux beta). Persisted first; when the
+/// connection is currently enabled it is restarted in the new mode. If the
+/// restart fails (e.g. TUN needs root), the error propagates with the
+/// `tun_not_applied:` prefix, the connection stays off, and the new mode
+/// remains selected so the user can fix privileges and reconnect — or flip
+/// back to proxy mode here.
+#[tauri::command]
+pub async fn set_connection_mode(
+    app_handle: tauri::AppHandle,
+    mode: String,
+) -> Result<serde_json::Value, String> {
+    let Some(parsed) = config::ConnectionMode::parse(&mode) else {
+        return Err(format!("unknown connection mode: {}", mode));
+    };
+    let state = app_handle.state::<std::sync::Arc<AppState>>().inner().clone();
+    let current = {
+        let mut config = state.config.write().await;
+        let prev = config.get().connection_mode;
+        config.get_mut().connection_mode = parsed;
+        config.save().map_err(|e| e.to_string())?;
+        prev
+    };
+    let enabled = state.config.read().await.get().enabled;
+
+    if enabled && current != parsed {
+        disable_inner(&app_handle, &state).await?;
+        // Propagates tun_not_applied / os_proxy_not_applied unchanged.
+        enable_proxy(app_handle.clone()).await?;
+    }
+
+    Ok(serde_json::json!({
+        "success": true,
+        "connectionMode": parsed.as_str(),
+    }))
 }
 
 /// Expand `%VAR%` (Windows) and `$VAR` (Unix) so the UI can ship portable

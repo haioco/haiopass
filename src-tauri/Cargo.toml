@@ -1,6 +1,6 @@
 [package]
 name = "haio-bypass"
-version = "3.3.2"
+version = "3.4.0-beta.1"
 edition = "2021"
 
 [lib]
@@ -41,6 +41,11 @@ rustls-native-certs = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 # Enrollment request ids are UUID v4 values the server validates as UUID.
 uuid = { version = "1", features = ["v4", "v5"] }
+# TUN (tunnel) mode: userspace IP stack over a TUN device. ipstack is pinned
+# exactly (1.0.2 was yanked); it terminates TCP/UDP inside this process so
+# apps that ignore system-proxy settings still route selectively.
+ipstack = "=1.1.1"
+tun = { version = "0.8", features = ["async"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
@@ -53,9 +58,17 @@ keyring = { version = "3", features = ["windows-native"] }
 # backend. `linux-native` (kernel session keyring) is deliberately NOT used: it
 # does not survive a reboot.
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+# SO_MARK on outbound sockets so the TUN engine's own direct/DNS traffic
+# bypasses the TUN default route (policy routing table 100, see tun::routes).
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
+
+[dev-dependencies]
+# Test-only packet crafting for the ipstack-over-duplex TUN engine test.
+# Version matches ipstack 1.1.1's own etherparse so packets agree byte-for-byte.
+etherparse = { version = "0.21", default-features = false, features = ["std"] }
 
 [features]
 default = ["custom-protocol"]

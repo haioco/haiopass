@@ -35,6 +35,10 @@ second user or team seat.
 - **Per-app routing** — save the apps you use through the tunnel and launch each with one click;
   Chromium/Electron apps get their proxy flags automatically and a running instance can be closed
   and relaunched, no driver required. Linux AppImage, Flatpak and Snap apps are supported.
+- **Tunnel mode (beta, Linux)** — Settings → Connection mode → Tunnel: a virtual interface captures
+  all traffic, so even apps and games that ignore the system proxy follow the same allowlist — no
+  per-app proxy launch, no manual proxy bridge. Needs administrator/root on Linux; IPv4 only. Beta
+  builds ship as GitHub prereleases only and never auto-update stable installs.
 - **Gaming mode** — more UDP associations and a 15-minute idle timeout for game traffic.
 - **iPhone setup** — QR code of the existing single link for Streisand / Shadowrocket / Happ.
 - **One-click diagnostics** — ports, probe state, domain list and logs, with the password never
@@ -73,8 +77,10 @@ HaioBypass local proxy (127.0.0.1:11032)
 - The app configures the OS proxy (Windows registry, Linux gsettings/KDE, macOS `networksetup`),
   so browsers and proxy-aware apps follow the same rule.
 - Non-proxy-aware apps can be launched from the app with `HTTP_PROXY` / `ALL_PROXY` set.
-- No TUN/TAP driver is installed. Apps that ignore proxy settings (some games and installers) are
-  not covered yet.
+- No TUN/TAP driver is installed either way: proxy mode stays local listeners, and tunnel mode
+  (Linux beta) runs a userspace IP stack over a TUN interface only while it is on, restoring
+  routes and DNS when it stops. Apps that ignore proxy settings (some games and installers) are
+  covered in tunnel mode; in proxy mode, launch them from the app instead.
 
 ## Getting started
 

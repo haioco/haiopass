@@ -73,7 +73,10 @@ jobs:
           releaseName: 'HaioBypass ${{ github.ref_name }}'
           releaseBody: 'See the assets to download this version. What the app does to your machine: https://github.com/haioco/haiopass/blob/main/TRANSPARENCY.md'
           releaseDraft: true
-          prerelease: false
+          # Tags with a '-' suffix (e.g. v3.4.0-beta.1) ship as GitHub
+          # prereleases: they never become the repo's "latest" release and
+          # the in-app updater (which resolves /releases/latest) skips them.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           updaterJsonPreferNsis: true
 
       # Portable, no-install bundle (v2rayN-style). The NSIS installer is a
@@ -342,7 +345,7 @@ jobs:
   # variable DOWNLOAD_MIRROR_URL (e.g. https://my.haio.ir/downloads/haiopass).
   downloads-smoke:
     needs: publish
-    if: vars.DOWNLOAD_MIRROR_URL != ''
+    if: vars.DOWNLOAD_MIRROR_URL != '' && !contains(github.ref_name, '-')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

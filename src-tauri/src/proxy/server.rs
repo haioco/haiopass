@@ -57,6 +57,12 @@ impl ProxyServer {
         self.bind = bind.into();
     }
 
+    /// The live domain router. TUN mode shares this exact instance so
+    /// whitelist/bypass edits apply to tunnelled traffic immediately.
+    pub fn router(&self) -> Arc<DomainRouter> {
+        self.router.clone()
+    }
+
     pub async fn set_domains(&self, domains: Vec<String>) {
         self.router.set_domains(domains);
         self.invalidate_pac().await;

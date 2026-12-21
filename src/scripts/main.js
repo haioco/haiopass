@@ -389,9 +389,18 @@ window.appLoading = setLoading;
 // on macOS 15+ a cancelled or blocked admin prompt is the whole difference
 // between "connected" and "nothing opens".
 const OS_PROXY_FAILURE_CODE = 'os_proxy_not_applied';
+const TUN_FAILURE_CODE = 'tun_not_applied';
 
 function describeEnableError(error) {
   const raw = String(error || '');
+  if (raw.includes(TUN_FAILURE_CODE)) {
+    const t = translations[currentLang];
+    const detail = raw.split(`${TUN_FAILURE_CODE}:`)[1]?.trim() || '';
+    if (/root|privilege|admin|permission|not permitted|operation not permitted/i.test(detail)) {
+      return detail ? `${t.tunNeedsAdmin} (${detail})` : t.tunNeedsAdmin;
+    }
+    return detail ? `${t.tunNotApplied} (${detail})` : t.tunNotApplied;
+  }
   if (!raw.includes(OS_PROXY_FAILURE_CODE)) return raw;
   const t = translations[currentLang];
   const detail = raw.split(`${OS_PROXY_FAILURE_CODE}:`)[1]?.trim() || '';
@@ -548,7 +557,7 @@ function domainCountText(data) {
 function applyStatusLabels(data, skipHealth = false) {
   const t = translations[currentLang];
   const enabled = Boolean(data.enabled);
-  needsProxyConsent = enabled && data.proxyConsent === false;
+  needsProxyConsent = enabled && data.proxyConsent === false && data.connectionMode !== 'tun';
   toggle.checked = enabled;
   statusBadge.textContent = enabled ? 'ON' : 'OFF';
   statusBadge.classList.toggle('on', enabled);
@@ -587,7 +596,10 @@ function applyStatusLabels(data, skipHealth = false) {
     // traffic never reaches it. Do not report a false "Connected" state.
     setConn('failed', t.consentNeeded);
     consentModal?.classList.remove('hidden');
-  } else if (enabled && data.osProxyApplied === false) {
+  } else if (enabled && data.connectionMode === 'tun' && data.tunActive === false) {
+    // Enabled on paper, but the TUN device is not up: never show «Connected».
+    setConn('failed', t.tunNotApplied);
+  } else if (enabled && data.connectionMode !== 'tun' && data.osProxyApplied === false) {
     // Enabled on paper, but no system takeover: never show «Connected».
     setConn('failed', t.osProxyNotApplied);
   } else if (enabled) {

@@ -48,6 +48,11 @@ fn gaming() -> bool {
     GAMING_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Shared with TUN mode, which applies the same longer idle timeouts.
+pub fn is_gaming_mode() -> bool {
+    gaming()
+}
+
 fn udp_idle_timeout() -> Duration {
     if gaming() { GAMING_IDLE_TIMEOUT } else { IDLE_TIMEOUT }
 }

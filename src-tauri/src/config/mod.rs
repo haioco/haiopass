@@ -36,6 +36,36 @@ pub enum ConfigSource {
 /// How a saved app is started. `Path` is an executable (including a
 /// `.AppImage`); `Flatpak`/`Snap` store the sandboxed app id/name because the
 /// inner executable cannot be launched from the host.
+/// How traffic reaches the tunnel. `Proxy` is the classic loopback
+/// HTTP/SOCKS listeners plus the (consented) OS-proxy takeover. `Tun` puts a
+/// TUN device in front of the whole system — every app is routed without
+/// per-app proxy settings — at the cost of elevated privileges and, for now,
+/// Linux-only support (see `tun` module).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionMode {
+    #[default]
+    Proxy,
+    Tun,
+}
+
+impl ConnectionMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "proxy" => Some(Self::Proxy),
+            "tun" | "tunnel" => Some(Self::Tun),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy",
+            Self::Tun => "tun",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum PerAppKind {
@@ -128,6 +158,10 @@ pub struct State {
     /// files, hence `serde(default)`.
     #[serde(default)]
     pub per_app_apps: Vec<PerAppEntry>,
+    /// Proxy listeners (default) vs TUN device. Missing on old
+    /// `state.json` files, hence `serde(default)` (`proxy`).
+    #[serde(default)]
+    pub connection_mode: ConnectionMode,
 }
 
 fn default_enabled() -> bool { false }
@@ -162,6 +196,7 @@ impl Default for State {
             device_certificate: None,
             preset_revision: 0,
             per_app_apps: Vec::new(),
+            connection_mode: ConnectionMode::Proxy,
         }
     }
 }
@@ -289,6 +324,26 @@ mod tests {
     #[test]
     fn default_source_is_manual() {
         assert_eq!(ConfigSource::default(), ConfigSource::Manual);
+    }
+
+    #[test]
+    fn legacy_state_defaults_to_proxy_mode() {
+        let state: State = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert_eq!(state.connection_mode, ConnectionMode::Proxy);
+    }
+
+    #[test]
+    fn connection_mode_round_trips_as_lowercase() {
+        let state = State {
+            connection_mode: ConnectionMode::Tun,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(json.contains("\"connectionMode\":\"tun\""));
+        let back: State = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.connection_mode, ConnectionMode::Tun);
+        assert_eq!(ConnectionMode::parse("TUN"), Some(ConnectionMode::Tun));
+        assert_eq!(ConnectionMode::parse("nope"), None);
     }
 
     #[test]

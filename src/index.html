@@ -513,6 +513,16 @@
                 </div>
                 <input type="number" id="portInput" min="1024" max="65535" value="11032" />
               </div>
+              <div class="setting-row">
+                <div class="setting-copy">
+                  <span data-i18n="connectionMode">Connection mode</span>
+                  <small data-i18n="connectionModeDesc">Tunnel: every app is routed with no proxy setup (Linux beta, needs admin)</small>
+                </div>
+                <select id="connectionModeSelect" class="text-input">
+                  <option value="proxy" data-i18n="connectionModeProxy">Proxy</option>
+                  <option value="tun" data-i18n="connectionModeTun">Tunnel (TUN)</option>
+                </select>
+              </div>
               <label class="setting-row">
                 <div class="setting-copy">
                   <span data-i18n="autostart">Start with system</span>

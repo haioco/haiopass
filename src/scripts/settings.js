@@ -6,6 +6,7 @@ const autostartToggle = document.getElementById('autostartToggle');
 const closeToTrayToggle = document.getElementById('closeToTrayToggle');
 const quicBlockToggle = document.getElementById('quicBlockToggle');
 const gamingToggle = document.getElementById('gamingToggle');
+const connectionModeSelect = document.getElementById('connectionModeSelect');
 const launchStatus = document.getElementById('launchStatus');
 const launchPresets = document.getElementById('launchPresets');
 const perAppList = document.getElementById('perAppList');
@@ -117,6 +118,10 @@ window.settingsModule = {
     closeToTrayToggle.checked = state.minimizeToTray !== false;
     quicBlockToggle.checked = Boolean(state.blockQuic);
     if (gamingToggle) gamingToggle.checked = Boolean(state.gamingMode);
+    if (connectionModeSelect) {
+      connectionModeSelect.value = state.connectionMode || 'proxy';
+      connectionModeSelect.dataset.current = connectionModeSelect.value;
+    }
 
     await refreshPerAppList();
   },
@@ -157,6 +162,22 @@ gamingToggle?.addEventListener('change', () => {
   saveToggle(gamingToggle, 'set_gaming_mode', {
     enabled: gamingToggle.checked,
   });
+});
+
+// Switching mode while connected restarts the connection in the new mode
+// (backend-side); a failure (e.g. TUN without admin rights) reverts here.
+connectionModeSelect?.addEventListener('change', async () => {
+  const previous = connectionModeSelect.dataset.current || 'proxy';
+  connectionModeSelect.disabled = true;
+  try {
+    await invoke('set_connection_mode', { mode: connectionModeSelect.value });
+    connectionModeSelect.dataset.current = connectionModeSelect.value;
+  } catch (error) {
+    connectionModeSelect.value = previous;
+    reportError(String(error) || t().settingsLoadFailed);
+  } finally {
+    connectionModeSelect.disabled = false;
+  }
 });
 
 /* Per-app routing: saved apps and one-click proxied launch. */

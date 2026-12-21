@@ -14,6 +14,7 @@ pub mod webview_check;
 pub mod portal;
 pub mod device;
 pub mod netfix;
+pub mod tun;
 
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -25,6 +26,10 @@ pub struct AppState {
     pub proxy: Arc<RwLock<Option<proxy::server::ProxyServer>>>,
     /// Loopback SOCKS5 listener used for UDP-capable applications.
     pub socks5: Arc<RwLock<Option<proxy::socks5::Socks5Server>>>,
+    /// TUN-mode engine (Linux beta). Present only while connection mode is
+    /// `tun` and the connection is enabled; the loopback listeners above
+    /// still run in tun mode for per-app launches.
+    pub tun: Arc<RwLock<Option<tun::TunService>>>,
     pub tunnel: Arc<RwLock<gate::manager::TunnelManager>>,
     pub domains: Arc<RwLock<domains::store::DomainStore>>,
     pub os_proxy: Arc<RwLock<osproxy::OsProxy>>,
@@ -66,6 +71,8 @@ pub fn run() {
                 .output();
             // Remove stale QUIC block rule from previous session
             let _ = osproxy::quic::unblock();
+            // Restore routing if a TUN-mode session died with the process
+            let _ = tun::cleanup_stale_routes();
         }
         prev_hook(info);
     }));
@@ -129,12 +136,15 @@ pub fn run() {
             .output();
         // Remove stale QUIC block rule left by the crashed session
         let _ = osproxy::quic::unblock();
+        // Restore routing if a TUN-mode session died with the process
+        let _ = tun::cleanup_stale_routes();
     }
 
     let state = Arc::new(AppState {
         config: Arc::new(RwLock::new(config)),
         proxy: Arc::new(RwLock::new(None)),
         socks5: Arc::new(RwLock::new(None)),
+        tun: Arc::new(RwLock::new(None)),
         tunnel: Arc::new(RwLock::new(gate::manager::TunnelManager::new())),
         domains: Arc::new(RwLock::new(domains::store::DomainStore::new())),
         os_proxy: Arc::new(RwLock::new(osproxy::OsProxy::new())),
@@ -187,6 +197,7 @@ pub fn run() {
             app::commands::set_proxy_consent,
             app::commands::set_quic_block,
             app::commands::set_gaming_mode,
+            app::commands::set_connection_mode,
             app::commands::launch_app,
             app::commands::list_per_app,
             app::commands::add_per_app,

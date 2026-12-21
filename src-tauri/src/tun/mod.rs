@@ -1,0 +1,1077 @@
+//! TUN (tunnel) mode engine — Linux, beta.
+//!
+//! While enabled this process owns the default route: a TUN device
+//! (`haio0`, 10.231.231.0/30) captures every IPv4 packet, and this engine
+//! terminates TCP/UDP in userspace (via `ipstack`) and re-originates each
+//! flow itself:
+//!
+//! - allowlisted host (same [`crate::proxy::router::DomainRouter`] the HTTP
+//!   proxy uses) → HaioGate tunnel, dialed **by hostname** over TCP, or via
+//!   gate UDP frames to the resolved real address;
+//! - everything else → a direct socket from this process, marked fwmark 1
+//!   so policy routing (table 100, see `routes`) sends it out the original
+//!   interface instead of looping back into the TUN.
+//!
+//! DNS is answered here: allowlisted A queries get a fake IP from the
+//! 198.18.0.0/15 pool (the engine maps it back to the hostname when the app
+//! connects); everything else is forwarded upstream byte-for-byte and the
+//! answer's real IPs are learned for pinned/DoH/IP-literal connections.
+//!
+//! IPv6 is untouched in v1 (allowlisted AAAA gets an empty NOERROR so apps
+//! fall back to IPv4). The gate server's own sockets are unmarked, so
+//! `routes::apply` installs a /32 exception for the gate IP resolved once
+//! at start-up; if that IP changes mid-session the gate dials re-enter the
+//! TUN and are handled as ordinary flows (slower, still functional).
+
+pub mod dns;
+pub mod fakeip;
+#[cfg(target_os = "linux")]
+pub mod routes;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+use crate::gate::client::{self, GateStream};
+use crate::gate::manager::SharedGateConfig;
+use crate::proxy::router::DomainRouter;
+use crate::proxy::udp::{self, MAX_DATAGRAM};
+
+use dns::Question;
+use fakeip::{is_fake_ip, FakeIpPool};
+
+/// One inbound datagram buffer. ipstack truncates an oversized datagram to
+/// the read buffer (dropping the tail), so this must comfortably exceed the
+/// MTU; 64 KiB covers jumbo DNS responses too.
+const UDP_BUF: usize = 65535;
+const STREAM_BUF: usize = 32 * 1024;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const GAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn idle_timeout() -> Duration {
+    if crate::proxy::socks5::is_gaming_mode() {
+        GAMING_IDLE_TIMEOUT
+    } else {
+        IDLE_TIMEOUT
+    }
+}
+
+/// DNS/gateway address on the TUN subnet (see routes::TUN_ADDR). Defined
+/// here too so non-Linux builds/tests share the upstream-selection logic.
+#[cfg(target_os = "linux")]
+const TUN_DNS_ADDR: Ipv4Addr = routes::TUN_ADDR;
+#[cfg(not(target_os = "linux"))]
+const TUN_DNS_ADDR: Ipv4Addr = Ipv4Addr::new(10, 231, 231, 1);
+
+#[derive(Clone)]
+struct Ctx {
+    router: Arc<DomainRouter>,
+    gate: SharedGateConfig,
+    pool: Arc<FakeIpPool>,
+    /// First nameserver from /etc/resolv.conf (usually the 127.0.0.53 stub),
+    /// captured before routes changed. Used when a DNS query is addressed to
+    /// the TUN gateway itself or to a fake IP.
+    upstream_dns: Option<Ipv4Addr>,
+}
+
+/// Where an inbound TUN flow goes. Pure decision, unit-tested below.
+#[derive(Debug, PartialEq, Eq)]
+enum Dest {
+    /// Dial the gate by hostname.
+    Tunnel(String),
+    /// Dial this exact (real) address directly.
+    DirectAddr(SocketAddr),
+    /// Resolve the hostname to its real address, then dial directly.
+    /// (Fake-IP host that the router says must NOT be tunnelled.)
+    DirectDomain(String),
+}
+
+/// Decide the fate of a flow to `peer`. `None` drops the flow: a fake IP
+/// whose hostname mapping expired can never be dialed for real (198.18/15
+/// is unrouteable) and silently dialing it would hang the app.
+fn resolve_dest(peer: SocketAddr, pool: &FakeIpPool, router: &DomainRouter) -> Option<Dest> {
+    let ip = match peer.ip() {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(_) => return None, // IPv6 is not handled by the TUN in v1
+    };
+    if let Some(host) = pool.lookup_host(ip) {
+        return Some(if router.should_proxy(&host) {
+            Dest::Tunnel(host)
+        } else {
+            Dest::DirectDomain(host)
+        });
+    }
+    if is_fake_ip(ip) {
+        return None;
+    }
+    // Real IP captured by the default route (app connected to a literal or
+    // pinned address). Tunnel it only if we learned it belongs to an
+    // allowlisted name from an earlier forwarded DNS answer.
+    if let Some(host) = pool.real_reverse(ip) {
+        if router.should_proxy(&host) {
+            return Some(Dest::Tunnel(host));
+        }
+    }
+    Some(Dest::DirectAddr(peer))
+}
+
+/// Upstream resolver for a forwarded DNS query addressed to `peer_ip`.
+/// Queries sent to the TUN gateway (TUN_DNS_ADDR) or into the fake range have
+/// no real server behind them, so they go to the captured resolv.conf
+/// server (or a public fallback). Everything else — including the
+/// 127.0.0.53 stub — is forwarded to as addressed: our marked socket
+/// reaches it without entering the TUN again.
+fn upstream_for(peer_ip: IpAddr, fallback: Option<Ipv4Addr>) -> Ipv4Addr {
+    let unusable = |ip: Ipv4Addr| {
+        is_fake_ip(ip)
+            || ip == TUN_DNS_ADDR
+            || ip.is_unspecified()
+    };
+    match peer_ip {
+        IpAddr::V4(ip) if !unusable(ip) => ip,
+        _ => fallback
+            .filter(|ip| !unusable(*ip))
+            .unwrap_or(Ipv4Addr::new(1, 1, 1, 1)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outbound sockets owned by the engine. They must not re-enter the TUN:
+// on Linux they carry SO_MARK=1 and policy routing sends them out the
+// original interface (table 100). The gate client is the exception — its
+// sockets are unmarked and rely on the /32 gate exception route.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn set_mark(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    let mark: u32 = routes::MARK;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            &mark as *const u32 as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Create a connected UDP socket to `addr`, marked (Linux) so replies and
+/// requests bypass the TUN default route.
+fn marked_udp_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let bind: SocketAddr = match addr {
+        SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+        SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
+    };
+    let sock = std::net::UdpSocket::bind(bind)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if let Err(e) = set_mark(sock.as_raw_fd()) {
+            // Without the mark this socket loops into the TUN and the flow
+            // dies slowly; fail fast instead so the caller drops only this
+            // session instead of spinning a loop.
+            return Err(e);
+        }
+    }
+    sock.connect(addr)?;
+    // Every caller hands this to tokio's UdpSocket::from_std, which refuses
+    // blocking-mode sockets.
+    sock.set_nonblocking(true)?;
+    Ok(sock)
+}
+
+#[cfg(target_os = "linux")]
+fn marked_tcp_connect_blocking(addr: SocketAddr) -> std::io::Result<std::net::TcpStream> {
+    use std::os::unix::io::FromRawFd;
+    let ip = match addr.ip() {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "marked TCP connect is IPv4-only",
+            ))
+        }
+    };
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // On any failure below the fd is closed by the error return path.
+    let close_on_err = |e: std::io::Error| {
+        unsafe { libc::close(fd) };
+        e
+    };
+    set_mark(fd).map_err(close_on_err)?;
+    let mut sockaddr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    sockaddr.sin_family = libc::AF_INET as libc::sa_family_t;
+    sockaddr.sin_port = addr.port().to_be();
+    sockaddr.sin_addr = libc::in_addr {
+        s_addr: u32::from(ip).to_be(),
+    };
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            &sockaddr as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::WouldBlock && err.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(close_on_err(err));
+        }
+        // Wait for the connect to complete (or time out).
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, 10_000) };
+        if prc == 0 {
+            return Err(close_on_err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timed out",
+            )));
+        }
+        if prc < 0 {
+            return Err(close_on_err(std::io::Error::last_os_error()));
+        }
+        let mut so_error: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let grc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut so_error as *mut libc::c_int as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if grc != 0 {
+            return Err(close_on_err(std::io::Error::last_os_error()));
+        }
+        if so_error != 0 {
+            return Err(close_on_err(std::io::Error::from_raw_os_error(so_error)));
+        }
+    }
+    let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+async fn marked_tcp_connect(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    #[cfg(target_os = "linux")]
+    {
+        let joined = tokio::task::spawn_blocking(move || marked_tcp_connect_blocking(addr)).await;
+        let std_stream = joined.map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::Other, format!("connect task failed: {e}"))
+        })??;
+        // from_std sets the stream nonblocking itself; be explicit anyway is
+        // not possible post-conversion, and tokio requires it beforehand —
+        // our blocking socket was created SOCK_NONBLOCK, so this is safe.
+        TcpStream::from_std(std_stream)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        TcpStream::connect(addr).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gate dialing (same one-retry semantics as the HTTP proxy / SOCKS5 paths).
+// ---------------------------------------------------------------------------
+
+async fn current_gate_config(gate: &SharedGateConfig) -> Result<crate::config::GateConfig, String> {
+    gate.read()
+        .await
+        .clone()
+        .ok_or_else(|| "Tunnel is not connected — no server credentials are set".to_string())
+}
+
+async fn dial_gate_retry(gate: &SharedGateConfig, host: &str, port: u16) -> Result<GateStream, String> {
+    let config = current_gate_config(gate).await?;
+    match client::dial(&config, host, port).await {
+        Ok(stream) => Ok(stream),
+        Err(e) => {
+            tracing::warn!("TUN gate dial to {}:{} failed once, retrying: {}", host, port, e);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let config = current_gate_config(gate).await?;
+            client::dial(&config, host, port).await.map_err(|e| e.to_string())
+        }
+    }
+}
+
+async fn dial_udp_retry(gate: &SharedGateConfig) -> Result<GateStream, String> {
+    let config = current_gate_config(gate).await?;
+    match client::dial_udp(&config).await {
+        Ok(stream) => Ok(stream),
+        Err(e) => {
+            tracing::warn!("TUN gate UDP dial failed once, retrying: {}", e);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let config = current_gate_config(gate).await?;
+            client::dial_udp(&config).await.map_err(|e| e.to_string())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DNS
+// ---------------------------------------------------------------------------
+
+fn build_dns_query(host: &str, id: u16) -> Vec<u8> {
+    let mut q = Vec::with_capacity(host.len() + 18);
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1
+    q.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    q.extend_from_slice(&0u16.to_be_bytes());
+    q.extend_from_slice(&0u16.to_be_bytes());
+    q.extend_from_slice(&0u16.to_be_bytes());
+    for label in host.trim_end_matches('.').split('.') {
+        if label.len() > 63 {
+            break;
+        }
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&dns::QTYPE_A.to_be_bytes());
+    q.extend_from_slice(&1u16.to_be_bytes());
+    q
+}
+
+/// Resolve `host` to its REAL IPv4 address. The system resolver cannot be
+/// trusted here: with routes up it answers through our own DNS handler and
+/// hands back a fake IP for allowlisted names. So: accept a non-fake answer
+/// from the system resolver if one comes, otherwise ask the upstream
+/// resolver directly over a marked socket (which bypasses the TUN and gets
+/// the real answer from the stub or the network).
+async fn resolve_real_ipv4(host: &str, port: u16, ctx: &Ctx) -> Option<SocketAddr> {
+    if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+        for addr in addrs {
+            if let IpAddr::V4(v4) = addr.ip() {
+                if !is_fake_ip(v4) {
+                    ctx.pool.learn_real(host, v4);
+                    return Some(SocketAddr::new(IpAddr::V4(v4), port));
+                }
+            }
+        }
+    }
+    let upstream = upstream_for(IpAddr::V4(TUN_DNS_ADDR), ctx.upstream_dns);
+    let sock = marked_udp_socket(SocketAddr::new(IpAddr::V4(upstream), 53)).ok()?;
+    let sock = tokio::net::UdpSocket::from_std(sock).ok()?;
+    let id = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0xBEEF))
+        .rotate_left(16) as u16;
+    let query = build_dns_query(host, id);
+    sock.send(&query).await.ok()?;
+    let mut buf = vec![0u8; UDP_BUF];
+    let n = tokio::time::timeout(DNS_TIMEOUT, sock.recv(&mut buf)).await.ok()?.ok()?;
+    for ip in dns::parse_a_records(&buf[..n]) {
+        ctx.pool.learn_real(host, ip);
+        return Some(SocketAddr::new(IpAddr::V4(ip), port));
+    }
+    None
+}
+
+/// Answer (or forward) one DNS query. `None` drops the datagram.
+async fn handle_dns_query(query: &[u8], peer_ip: IpAddr, ctx: &Ctx) -> Option<Vec<u8>> {
+    let q: Question = dns::parse_question(query)?;
+    if !q.qname.is_empty() && ctx.router.should_proxy(&q.qname) {
+        match q.qtype {
+            dns::QTYPE_A => {
+                let fake = ctx.pool.alloc(&q.qname);
+                return Some(dns::build_a_response(query, &q, &[fake]));
+            }
+            dns::QTYPE_AAAA => {
+                // IPv4-only TUN: empty NOERROR forces the v4 fallback.
+                return Some(dns::build_empty_response(query, &q));
+            }
+            _ => {}
+        }
+    }
+    // Forward byte-for-byte so EDNS/DNSSEC/exotic types survive untouched.
+    let upstream = upstream_for(peer_ip, ctx.upstream_dns);
+    let sock = marked_udp_socket(SocketAddr::new(IpAddr::V4(upstream), 53)).ok()?;
+    let sock = tokio::net::UdpSocket::from_std(sock).ok()?;
+    if sock.send(query).await.is_err() {
+        return Some(dns::build_servfail(query, &q));
+    }
+    let mut buf = vec![0u8; UDP_BUF];
+    match tokio::time::timeout(DNS_TIMEOUT, sock.recv(&mut buf)).await {
+        Ok(Ok(n)) => {
+            let resp = buf[..n].to_vec();
+            for ip in dns::parse_a_records(&resp) {
+                ctx.pool.learn_real(&q.qname, ip);
+            }
+            Some(resp)
+        }
+        _ => Some(dns::build_servfail(query, &q)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relays
+// ---------------------------------------------------------------------------
+
+/// Bidirectional TCP relay with an idle timeout (last activity wins), the
+/// same shape as the SOCKS5 relay.
+async fn relay_tcp<A, B>(mut a: A, mut b: B) -> std::io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut a_read, mut a_write) = tokio::io::split(&mut a);
+    let (mut b_read, mut b_write) = tokio::io::split(&mut b);
+    let mut to_b = vec![0u8; STREAM_BUF];
+    let mut to_a = vec![0u8; STREAM_BUF];
+    let idle = idle_timeout();
+    loop {
+        let step = tokio::time::timeout(idle, async {
+            tokio::select! {
+                result = a_read.read(&mut to_b) => {
+                    let n = result?;
+                    if n == 0 { return Ok::<bool, std::io::Error>(false); }
+                    b_write.write_all(&to_b[..n]).await?;
+                }
+                result = b_read.read(&mut to_a) => {
+                    let n = result?;
+                    if n == 0 { return Ok::<bool, std::io::Error>(false); }
+                    a_write.write_all(&to_a[..n]).await?;
+                }
+            }
+            Ok::<bool, std::io::Error>(true)
+        })
+        .await;
+        match step {
+            Ok(Ok(true)) => continue,
+            Ok(Ok(false)) => break,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                tracing::debug!("TUN TCP session idle for {:?}, closing", idle);
+                break;
+            }
+        }
+    }
+    let _ = a.shutdown().await;
+    let _ = b.shutdown().await;
+    Ok(())
+}
+
+async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
+    let peer = stream.peer_addr();
+    let port = peer.port();
+    let Some(dest) = resolve_dest(peer, &ctx.pool, &ctx.router) else {
+        tracing::debug!("TUN TCP {}: fake IP expired, dropping", peer);
+        return;
+    };
+    let result = match dest {
+        Dest::Tunnel(host) => match dial_gate_retry(&ctx.gate, &host, port).await {
+            Ok(remote) => relay_tcp(&mut stream, remote).await,
+            Err(e) => {
+                tracing::debug!("TUN TCP {} -> gate {}:{}: {}", peer, host, port, e);
+                return;
+            }
+        },
+        Dest::DirectAddr(addr) => match marked_tcp_connect(addr).await {
+            Ok(remote) => relay_tcp(&mut stream, remote).await,
+            Err(e) => {
+                tracing::debug!("TUN TCP {} -> direct {}: {}", peer, addr, e);
+                return;
+            }
+        },
+        Dest::DirectDomain(host) => {
+            let Some(addr) = resolve_real_ipv4(&host, port, &ctx).await else {
+                tracing::debug!("TUN TCP {} -> {}: resolution failed", peer, host);
+                return;
+            };
+            match marked_tcp_connect(addr).await {
+                Ok(remote) => relay_tcp(&mut stream, remote).await,
+                Err(e) => {
+                    tracing::debug!("TUN TCP {} -> direct {} ({}): {}", peer, addr, host, e);
+                    return;
+                }
+            }
+        }
+    };
+    if let Err(e) = result {
+        tracing::debug!("TUN TCP {} session ended: {}", peer, e);
+    }
+}
+
+/// One DNS session (client → one resolver). ipstack keys the session by the
+/// 4-tuple, so every datagram here goes to the same resolver:53.
+async fn dns_session(mut stream: ipstack::IpStackUdpStream, peer_ip: IpAddr, ctx: Ctx) {
+    let mut buf = vec![0u8; UDP_BUF];
+    loop {
+        let n = match stream.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        let Some(resp) = handle_dns_query(&buf[..n], peer_ip, &ctx).await else {
+            continue;
+        };
+        // Single write = single packet. write_all would split an oversized
+        // response into extra packets (ipstack truncates per packet).
+        let _ = stream.write(&resp).await;
+    }
+}
+
+/// UDP relay through an open gate UDP session. Destination frames carry the
+/// resolved real address (the gate frame format is IP-only).
+async fn relay_udp_tunnel(
+    mut stream: ipstack::IpStackUdpStream,
+    tunnel: GateStream,
+    frame_addr: SocketAddr,
+    peer: SocketAddr,
+) {
+    let (mut tunnel_read, mut tunnel_write) = tokio::io::split(tunnel);
+    let idle_for = idle_timeout();
+    let idle = tokio::time::sleep(idle_for);
+    tokio::pin!(idle);
+    let mut buf = vec![0u8; UDP_BUF];
+    let mut chunk = vec![0u8; STREAM_BUF];
+    let mut pending: Vec<u8> = Vec::with_capacity(MAX_DATAGRAM * 2);
+    loop {
+        tokio::select! {
+            _ = &mut idle => {
+                tracing::debug!("TUN UDP {} idle for {:?}, closing", peer, idle_for);
+                break;
+            }
+            result = stream.read(&mut buf) => {
+                let n = match result { Ok(n) => n, Err(_) => break };
+                if n == 0 { break; }
+                if n > MAX_DATAGRAM { continue; }
+                let frame = udp::encode_frame(frame_addr, &buf[..n]);
+                if tunnel_write.write_all(&frame).await.is_err() { break; }
+            }
+            result = tunnel_read.read(&mut chunk) => {
+                let n = match result { Ok(n) => n, Err(_) => break };
+                if n == 0 { break; }
+                pending.extend_from_slice(&chunk[..n]);
+                if pending.len() > 4 * MAX_DATAGRAM {
+                    tracing::debug!("TUN UDP {} frame buffer overflow", peer);
+                    break;
+                }
+                let mut consumed_total = 0usize;
+                while let Some((frame, consumed)) = udp::decode_frame(&pending[consumed_total..]) {
+                    // Single write per datagram (see dns_session).
+                    let _ = stream.write(&frame.payload).await;
+                    consumed_total += consumed;
+                }
+                if consumed_total > 0 {
+                    pending.drain(..consumed_total);
+                }
+            }
+        }
+        idle.as_mut().reset(tokio::time::Instant::now() + idle_for);
+    }
+}
+
+/// Direct UDP relay over one marked socket connected to `addr`.
+async fn relay_udp_direct(
+    mut stream: ipstack::IpStackUdpStream,
+    sock: tokio::net::UdpSocket,
+    peer: SocketAddr,
+) {
+    let idle_for = idle_timeout();
+    let idle = tokio::time::sleep(idle_for);
+    tokio::pin!(idle);
+    let mut buf = vec![0u8; UDP_BUF];
+    let mut reply = vec![0u8; UDP_BUF];
+    loop {
+        tokio::select! {
+            _ = &mut idle => {
+                tracing::debug!("TUN UDP {} idle for {:?}, closing", peer, idle_for);
+                break;
+            }
+            result = stream.read(&mut buf) => {
+                let n = match result { Ok(n) => n, Err(_) => break };
+                if n == 0 { break; }
+                if sock.send(&buf[..n]).await.is_err() { break; }
+            }
+            result = sock.recv(&mut reply) => {
+                let n = match result { Ok(n) => n, Err(_) => break };
+                if n == 0 { continue; }
+                // Single write per datagram (see dns_session).
+                let _ = stream.write(&reply[..n]).await;
+            }
+        }
+        idle.as_mut().reset(tokio::time::Instant::now() + idle_for);
+    }
+}
+
+async fn handle_udp(stream: ipstack::IpStackUdpStream, ctx: Ctx) {
+    let peer = stream.peer_addr();
+    if peer.port() == 53 {
+        dns_session(stream, peer.ip(), ctx).await;
+        return;
+    }
+    let port = peer.port();
+    let Some(dest) = resolve_dest(peer, &ctx.pool, &ctx.router) else {
+        tracing::debug!("TUN UDP {}: fake IP expired, dropping", peer);
+        return;
+    };
+    match dest {
+        Dest::Tunnel(host) => {
+            let Some(frame_addr) = resolve_real_ipv4(&host, port, &ctx).await else {
+                tracing::debug!("TUN UDP {} -> {}: resolution failed", peer, host);
+                return;
+            };
+            match dial_udp_retry(&ctx.gate).await {
+                Ok(tunnel) => relay_udp_tunnel(stream, tunnel, frame_addr, peer).await,
+                Err(e) => tracing::debug!("TUN UDP {} -> gate {}: {}", peer, host, e),
+            }
+        }
+        Dest::DirectAddr(addr) => match marked_udp_socket(addr)
+            .and_then(|s| tokio::net::UdpSocket::from_std(s).map_err(|e| e))
+        {
+            Ok(sock) => relay_udp_direct(stream, sock, peer).await,
+            Err(e) => tracing::debug!("TUN UDP {} -> direct {}: {}", peer, addr, e),
+        },
+        Dest::DirectDomain(host) => {
+            let Some(addr) = resolve_real_ipv4(&host, port, &ctx).await else {
+                tracing::debug!("TUN UDP {} -> {}: resolution failed", peer, host);
+                return;
+            };
+            match marked_udp_socket(addr).and_then(|s| tokio::net::UdpSocket::from_std(s)) {
+                Ok(sock) => relay_udp_direct(stream, sock, peer).await,
+                Err(e) => tracing::debug!("TUN UDP {} -> direct {} ({}): {}", peer, addr, host, e),
+            }
+        }
+    }
+}
+
+/// Answer one ICMP echo request; drop everything else. The ipstack
+/// `send` swaps src/dst and stamps the protocol, so only the ICMP header
+/// (type 0 + fresh checksum) needs building here.
+fn handle_unknown(u: &ipstack::IpStackUnknownTransport) {
+    if !u.src_addr().is_ipv4() || u.ip_protocol() != ipstack::IpNumber::ICMP {
+        return;
+    }
+    let payload = u.payload();
+    if payload.len() < 8 || payload[0] != 8 {
+        return; // echo request only (type 8)
+    }
+    let mut reply = payload.to_vec();
+    reply[0] = 0; // echo reply
+    reply[2] = 0;
+    reply[3] = 0;
+    let checksum = icmp_checksum(&reply);
+    reply[2..4].copy_from_slice(&checksum.to_be_bytes());
+    let _ = u.send(reply);
+}
+
+fn icmp_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut chunks = data.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    if let Some(last) = chunks.remainder().first() {
+        sum += (*last as u32) << 8;
+    }
+    while sum > 0xFFFF {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+// ---------------------------------------------------------------------------
+// Engine
+// ---------------------------------------------------------------------------
+
+fn ipstack_config() -> ipstack::IpStackConfig {
+    let mut config = ipstack::IpStackConfig::default();
+    config
+        .mtu(1500)
+        .expect("1500 is a valid MTU");
+    let mut tcp_config = ipstack::TcpConfig::default();
+    tcp_config.options = Some(vec![ipstack::TcpOptions::MaximumSegmentSize(1460)]);
+    tcp_config.max_unacked_bytes = 256 * 1024;
+    config.with_tcp_config(tcp_config);
+    config.udp_timeout(Duration::from_secs(120));
+    config
+}
+
+/// Run the accept loop over any AsyncRead+AsyncWrite device — the real TUN
+/// device in production, a tokio duplex pair in tests.
+fn spawn_engine<D>(device: D, ctx: Ctx, stop_flag: Arc<AtomicBool>, stop: Arc<Notify>) -> JoinHandle<()>
+where
+    D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut stack = ipstack::IpStack::new(ipstack_config(), device);
+        loop {
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let accepted = tokio::select! {
+                _ = stop.notified() => break,
+                a = stack.accept() => a,
+            };
+            let stream = match accepted {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::debug!("TUN accept ended: {}", e);
+                    break;
+                }
+            };
+            match stream {
+                ipstack::IpStackStream::Tcp(tcp) => {
+                    let c = ctx.clone();
+                    tokio::spawn(async move { handle_tcp(tcp, c).await });
+                }
+                ipstack::IpStackStream::Udp(udp) => {
+                    let c = ctx.clone();
+                    tokio::spawn(async move { handle_udp(udp, c).await });
+                }
+                ipstack::IpStackStream::UnknownTransport(u) => handle_unknown(&u),
+                ipstack::IpStackStream::UnknownNetwork(_) => {}
+            }
+        }
+    })
+}
+
+/// Live TUN service: the engine task plus the routing state to undo on stop.
+pub struct TunService {
+    handle: Option<JoinHandle<()>>,
+    stop_flag: Arc<AtomicBool>,
+    stop: Arc<Notify>,
+    #[cfg(target_os = "linux")]
+    saved: Option<routes::SavedRoutes>,
+}
+
+impl TunService {
+    /// Start the TUN device, routing and engine. `gate_server_hint` is the
+    /// gate server host/IP from the live gate config; it is resolved to an
+    /// IP *before* routes change so the /32 exception can be installed.
+    /// Errors are plain strings; the caller wraps them with the
+    /// `tun_not_applied:` failure code the frontend understands.
+    pub async fn start(
+        router: Arc<DomainRouter>,
+        gate: SharedGateConfig,
+        gate_server_hint: Option<String>,
+    ) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        {
+            Self::start_linux(router, gate, gate_server_hint).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (router, gate, gate_server_hint);
+            Err("tunnel mode is only available on Linux in this release".to_string())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn start_linux(
+        router: Arc<DomainRouter>,
+        gate: SharedGateConfig,
+        gate_server_hint: Option<String>,
+    ) -> Result<Self, String> {
+        // Resolve the gate IP before touching routes (DNS still normal).
+        let gate_ip = match gate_server_hint.as_deref() {
+            Some(hint) if !hint.trim().is_empty() => {
+                let hint = hint.trim();
+                if let Ok(ip) = hint.parse::<IpAddr>() {
+                    match ip {
+                        IpAddr::V4(v4) => Some(v4),
+                        IpAddr::V6(_) => None,
+                    }
+                } else {
+                    match tokio::net::lookup_host((hint, 443)).await {
+                        Ok(mut addrs) => addrs.find_map(|a| match a.ip() {
+                            IpAddr::V4(v4) => Some(v4),
+                            IpAddr::V6(_) => None,
+                        }),
+                        Err(e) => {
+                            tracing::warn!("TUN: cannot resolve gate server {} ({})", hint, e);
+                            None
+                        }
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        let mut tun_config = tun::Configuration::default();
+        tun_config
+            .tun_name(routes::TUN_NAME)
+            .address(routes::TUN_DEVICE_ADDR)
+            .netmask(routes::TUN_NETMASK)
+            .mtu(1500)
+            .up();
+        tun_config.platform_config(|p| {
+            // Never exit the process on missing privileges: let creation
+            // fail with an error the UI can show instead.
+            p.ensure_root_privileges(false);
+        });
+        let device = tun::create_as_async(&tun_config).map_err(|e| {
+            format!(
+                "cannot create TUN device {} ({}) — tunnel mode needs administrator/root privileges",
+                routes::TUN_NAME, e
+            )
+        })?;
+
+        // Read the upstream resolver before apply() rewrites /etc/resolv.conf.
+        let upstream_dns = routes::resolv_conf_server();
+
+        // Routes after the device exists; on failure the device drops here
+        // and the interface goes away with it.
+        let saved = routes::apply(gate_ip)?;
+        tracing::info!(
+            "TUN mode up: {} ({}/30), gate exception {:?}",
+            routes::TUN_NAME,
+            routes::TUN_ADDR,
+            gate_ip
+        );
+
+        let ctx = Ctx {
+            router,
+            gate,
+            pool: Arc::new(FakeIpPool::default()),
+            upstream_dns,
+        };
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Notify::new());
+        let handle = spawn_engine(device, ctx, stop_flag.clone(), stop.clone());
+        Ok(Self {
+            handle: Some(handle),
+            stop_flag,
+            stop,
+            saved: Some(saved),
+        })
+    }
+
+    /// Stop the engine task, then restore the original routing layout.
+    /// Best-effort by design: a restore failure is logged by the caller but
+    /// must never block connection teardown.
+    pub async fn stop(&mut self) -> Result<(), String> {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop.notify_waiters();
+        self.stop.notify_one();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(saved) = self.saved.take() {
+            routes::restore(&saved)?;
+        }
+        Ok(())
+    }
+}
+
+/// Best-effort cleanup of routing left behind by a crashed run. Called from
+/// the crash-sentinel paths in `lib.rs`; synchronous on purpose.
+pub fn cleanup_stale_routes() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        routes::cleanup_stale()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn router() -> Arc<DomainRouter> {
+        Arc::new(DomainRouter::new(
+            vec!["google.com".to_string()],
+            vec![],
+        ))
+    }
+
+    #[test]
+    fn dest_prefers_tunnel_for_allowlisted_fake_ip() {
+        let pool = FakeIpPool::default();
+        let fake = pool.alloc("www.google.com");
+        let peer: SocketAddr = (fake, 443).into();
+        assert_eq!(
+            resolve_dest(peer, &pool, &router()),
+            Some(Dest::Tunnel("www.google.com".to_string()))
+        );
+    }
+
+    #[test]
+    fn dest_direct_domain_for_bypassed_fake_ip() {
+        let pool = FakeIpPool::default();
+        let fake = pool.alloc("example.com");
+        let peer: SocketAddr = (fake, 80).into();
+        assert_eq!(
+            resolve_dest(peer, &pool, &router()),
+            Some(Dest::DirectDomain("example.com".to_string()))
+        );
+    }
+
+    #[test]
+    fn dest_expired_fake_ip_is_dropped() {
+        let pool = FakeIpPool::default();
+        let peer: SocketAddr = (Ipv4Addr::new(198, 18, 9, 9), 443).into();
+        assert_eq!(resolve_dest(peer, &pool, &router()), None);
+    }
+
+    #[test]
+    fn dest_learned_real_ip_tunnels_when_allowlisted() {
+        let pool = FakeIpPool::default();
+        pool.learn_real("www.google.com", Ipv4Addr::new(142, 250, 1, 1));
+        let peer: SocketAddr = (Ipv4Addr::new(142, 250, 1, 1), 443).into();
+        assert_eq!(
+            resolve_dest(peer, &pool, &router()),
+            Some(Dest::Tunnel("www.google.com".to_string()))
+        );
+        let plain: SocketAddr = (Ipv4Addr::new(93, 184, 216, 34), 80).into();
+        assert_eq!(resolve_dest(plain, &pool, &router()), Some(Dest::DirectAddr(plain)));
+    }
+
+    #[test]
+    fn upstream_selection_skips_gateway_and_fake_range() {
+        let fallback = Some(Ipv4Addr::new(127, 0, 0, 53));
+        assert_eq!(
+            upstream_for(IpAddr::V4(TUN_DNS_ADDR), fallback),
+            Ipv4Addr::new(127, 0, 0, 53)
+        );
+        assert_eq!(
+            upstream_for(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5)), fallback),
+            Ipv4Addr::new(127, 0, 0, 53)
+        );
+        assert_eq!(
+            upstream_for(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)), fallback),
+            Ipv4Addr::new(127, 0, 0, 53)
+        );
+        assert_eq!(
+            upstream_for(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), fallback),
+            Ipv4Addr::new(8, 8, 8, 8)
+        );
+        assert_eq!(
+            upstream_for(IpAddr::V4(TUN_DNS_ADDR), None),
+            Ipv4Addr::new(1, 1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn icmp_checksum_matches_known_echo() {
+        // id=1 seq=1, zero checksum field; RFC 1071 sample-style check.
+        let mut msg = vec![8, 0, 0, 0, 0, 1, 0, 1];
+        let c = icmp_checksum(&msg);
+        msg[2..4].copy_from_slice(&c.to_be_bytes());
+        assert_eq!(icmp_checksum(&msg), 0);
+    }
+
+    fn dns_query(name: &str, qtype: u16) -> Vec<u8> {
+        let mut q = Vec::new();
+        q.extend_from_slice(&0x1234u16.to_be_bytes());
+        q.extend_from_slice(&0x0100u16.to_be_bytes());
+        q.extend_from_slice(&1u16.to_be_bytes());
+        q.extend_from_slice(&0u16.to_be_bytes());
+        q.extend_from_slice(&0u16.to_be_bytes());
+        q.extend_from_slice(&0u16.to_be_bytes());
+        for label in name.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&qtype.to_be_bytes());
+        q.extend_from_slice(&1u16.to_be_bytes());
+        q
+    }
+
+    fn udp_packet(src_port: u16, payload: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        etherparse::PacketBuilder::ipv4([172, 19, 0, 2], [172, 19, 0, 1], 64)
+            .udp(src_port, 53)
+            .write(&mut raw, payload)
+            .expect("packet build");
+        raw
+    }
+
+    /// Read one UDP payload from the duplex device, tolerating the packet
+    /// arriving in several reads.
+    async fn read_udp_payload(
+        peer: &mut (impl AsyncRead + Unpin),
+        timeout: Duration,
+    ) -> Option<Vec<u8>> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut acc: Vec<u8> = Vec::new();
+        let mut buf = vec![0u8; 65535];
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline - tokio::time::Instant::now();
+            match tokio::time::timeout(remaining, peer.read(&mut buf)).await {
+                Ok(Ok(0)) => return None,
+                Ok(Ok(n)) => {
+                    acc.extend_from_slice(&buf[..n]);
+                    if let Ok(sliced) = etherparse::SlicedPacket::from_ip(&acc) {
+                        if let Some(etherparse::TransportSlice::Udp(u)) = sliced.transport {
+                            return Some(u.payload().to_vec());
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn engine_answers_dns_over_duplex_device() {
+        let (mut app_side, device_side) = tokio::io::duplex(65536);
+        let ctx = Ctx {
+            router: router(),
+            gate: Arc::new(tokio::sync::RwLock::new(None)),
+            pool: Arc::new(FakeIpPool::default()),
+            upstream_dns: None,
+        };
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Notify::new());
+        let handle = spawn_engine(device_side, ctx, stop_flag.clone(), stop.clone());
+
+        // A query for an allowlisted name → one fake-IP answer.
+        let query = dns_query("www.google.com", dns::QTYPE_A);
+        app_side
+            .write_all(&udp_packet(53000, &query))
+            .await
+            .expect("write query");
+        let resp = read_udp_payload(&mut app_side, Duration::from_secs(3))
+            .await
+            .expect("dns response");
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1, "ANCOUNT");
+        let answers = dns::parse_a_records(&resp);
+        assert_eq!(answers.len(), 1);
+        assert!(is_fake_ip(answers[0]), "answer must be a fake IP: {:?}", answers[0]);
+
+        // AAAA for the same name → empty NOERROR (forces IPv4 fallback).
+        let query6 = dns_query("www.google.com", dns::QTYPE_AAAA);
+        app_side
+            .write_all(&udp_packet(53001, &query6))
+            .await
+            .expect("write query6");
+        let resp6 = read_udp_payload(&mut app_side, Duration::from_secs(3))
+            .await
+            .expect("dns response6");
+        assert_eq!(u16::from_be_bytes([resp6[6], resp6[7]]), 0, "ANCOUNT must be 0");
+
+        stop_flag.store(true, Ordering::Relaxed);
+        stop.notify_waiters();
+        handle.abort();
+    }
+}

@@ -3,6 +3,17 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
+## Unreleased (beta)
+
+- **Tunnel mode (Linux beta):** Settings → Connection mode gains a Tunnel option. While it is
+  on, a TUN interface (`haio0`) with fake-IP DNS captures all traffic: allowlisted domains enter
+  the HaioGate tunnel, everything else goes direct — apps and games that ignore the system proxy
+  need no per-app launch and no manual proxy bridge. Linux only, needs administrator/root,
+  IPv4 only. Ships in prerelease (`-beta`) builds only: the release workflow marks tags
+  containing `-` as GitHub prereleases, so a beta never becomes "latest" and never
+  auto-updates stable installs. Routes and `/etc/resolv.conf` are restored on stop, with
+  crash cleanup from the saved route state.
+
 ## 3.3.2 — 2026-12-21
 
 - **Honest zero-traffic warning:** the tunnel can authenticate while
