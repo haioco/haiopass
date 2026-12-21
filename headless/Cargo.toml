@@ -1,6 +1,6 @@
 [package]
 name = "haiobypass-headless"
-version = "3.3.2"
+version = "3.3.3"
 edition = "2021"
 description = "GUI-less HaioGate proxy server for Linux"
 license = "MIT"

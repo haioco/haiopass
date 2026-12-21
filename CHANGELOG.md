@@ -3,6 +3,15 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
+## 3.3.3 — 2026-12-21
+
+- **Linux: black window fixed (EGL_BAD_PARAMETER):** on Ubuntu machines without a
+  usable GPU/EGL driver, WebKitGTK's DMABUF renderer aborted display creation and
+  the app opened to a completely black window. The app now disables DMABUF
+  rendering and accelerated compositing itself at startup (ticket 640b1ce9); an
+  explicit `WEBKIT_DISABLE_DMABUF_RENDERER` / `WEBKIT_DISABLE_COMPOSITING_MODE`
+  already set in the environment still wins.
+
 ## 3.3.2 — 2026-12-21
 
 - **Honest zero-traffic warning:** the tunnel can authenticate while
