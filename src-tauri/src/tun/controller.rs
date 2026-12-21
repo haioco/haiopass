@@ -257,6 +257,14 @@ mod imp {
                             }
                             match serde_json::from_str::<HelperEvent>(line) {
                                 Ok(ev) => {
+                                    // Traffic totals belong to the GUI's
+                                    // counters, not to the request/response
+                                    // channel (a stray event there would be
+                                    // read as "unexpected helper response").
+                                    if let HelperEvent::Traffic { sent, recv } = &ev {
+                                        crate::traffic::set_remote(*sent, *recv);
+                                        continue;
+                                    }
                                     if tx.send(Incoming::Event(ev)).is_err() {
                                         break;
                                     }
@@ -267,6 +275,8 @@ mod imp {
                         Ok(None) | Err(_) => break,
                     }
                 }
+                // The helper owns the engine counters: they are gone with it.
+                crate::traffic::set_remote(0, 0);
                 if let Ok(mut st) = status.lock() {
                     if st.active {
                         st.last_error = Some("tunnel helper disconnected".into());

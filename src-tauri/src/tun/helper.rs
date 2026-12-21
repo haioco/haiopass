@@ -58,6 +58,9 @@ pub enum HelperEvent {
     Hello { version: String },
     Started,
     Stopped,
+    /// Periodic traffic totals from this (privileged) process, which owns
+    /// the TUN engine: the GUI process cannot read these atomics itself.
+    Traffic { sent: u64, recv: u64 },
     Error { message: String },
 }
 
@@ -148,12 +151,21 @@ async fn run_helper(socket_path: String) -> i32 {
     let mut router: Option<Arc<DomainRouter>> = None;
     let mut shared_gate: Option<SharedGateConfig> = None;
     let mut exit_code = 0;
+    // Report traffic totals once a second while a tunnel is running.
+    let mut traffic_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    traffic_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             _ = term.recv() => { tracing::info!("tun-helper: SIGTERM"); break; }
             _ = int.recv() => { tracing::info!("tun-helper: SIGINT"); break; }
             _ = hup.recv() => { tracing::info!("tun-helper: SIGHUP"); break; }
+            _ = traffic_tick.tick(), if service.is_some() => {
+                let (sent, recv) = crate::traffic::snapshot();
+                if !send_event(&mut writer, &HelperEvent::Traffic { sent, recv }).await {
+                    break;
+                }
+            }
             line = lines.next_line() => {
                 let line = match line {
                     Ok(Some(l)) => l,
