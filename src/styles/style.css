@@ -715,6 +715,9 @@ a {
 .conn-status.failed { color: var(--danger); }
 .conn-dot.failed { background: var(--danger); }
 
+.conn-status.warn { color: var(--warning); }
+.conn-dot.warn { background: var(--warning); }
+
 .stats {
   display: grid;
   grid-template-columns: 1fr 1fr 1.35fr;

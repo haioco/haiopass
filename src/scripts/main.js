@@ -593,6 +593,7 @@ function applyStatusLabels(data, skipHealth = false) {
   } else if (enabled) {
     if (!skipHealth) runHealthCheck();
   } else {
+    resetDialBaseline();
     setConn('off', t.proxyOff);
   }
 }
@@ -633,12 +634,61 @@ async function runHealthCheck() {
 
   try {
     const res = await invoke('test_connection');
-    const text = connectionMessage(res);
-    const state = effectiveConnectionState(res);
-    setConn(state === 'connected' ? 'connected' : 'failed', text);
+    renderConnectionResult(res);
   } catch (_) {
     setConn('failed', t.failed);
   }
+}
+
+/* Zero-traffic warning: the deep probe proves the tunnel authenticates, but
+ * browser/OS traffic may still never enter it (stale system proxy, a VPN or
+ * proxy extension owning the browser, ...) — tickets f4182c72 / 7a422f82
+ * showed «Connected» with tunneledConnections stuck at its session-start
+ * value while nothing opened. Warn (amber, not failed) when the tunnel is
+ * authenticated yet no real connection has been dialled since this session
+ * started, after a grace period so a just-connected app doesn't alarm.
+ * Traffic that flowed in the 2 minutes before the baseline counts as «this
+ * session is in use», so an already-browsing user isn't warned when idle. */
+const NO_TRAFFIC_GRACE_MS = 90_000;
+const TRAFFIC_RECENT_WINDOW_MS = 120_000;
+let dialBaseline = null;
+let dialBaselineAt = 0;
+let trafficFlowed = false;
+
+function resetDialBaseline() {
+  dialBaseline = null;
+  dialBaselineAt = 0;
+  trafficFlowed = false;
+}
+
+function renderConnectionResult(res) {
+  const t = translations[currentLang];
+  const state = effectiveConnectionState(res);
+  if (state !== 'connected') {
+    resetDialBaseline();
+    setConn(state === 'verifying' ? 'checking' : 'failed', connectionMessage(res));
+    return;
+  }
+  const dials = res && typeof res.tunneledConnections === 'number'
+    ? res.tunneledConnections
+    : null;
+  if (dials === null) {
+    setConn('connected', t.connected);
+    return;
+  }
+  if (dialBaseline === null) {
+    dialBaseline = dials;
+    dialBaselineAt = Date.now();
+    const lastActivity = res.lastActivityEpoch || 0;
+    trafficFlowed = lastActivity > 0
+      && dialBaselineAt - lastActivity * 1000 <= TRAFFIC_RECENT_WINDOW_MS;
+  }
+  if (dials > dialBaseline) trafficFlowed = true;
+  if (!trafficFlowed && Date.now() - dialBaselineAt >= NO_TRAFFIC_GRACE_MS) {
+    setConn('warn', t.noTrafficYet);
+    return;
+  }
+  setConn('connected', t.connected);
 }
 
 // Map the backend's connection state to a human sentence. The state is the
@@ -1010,6 +1060,7 @@ toggle.addEventListener('change', async () => {
   const t = translations[currentLang];
   showError(null);
   lastVerifiedConnectionState = null;
+  resetDialBaseline();
   setLoading(true, toggle.checked ? t.enabling : t.disabling);
 
   const port = Number.parseInt(portInput.value, 10) || 11032;
@@ -1045,6 +1096,7 @@ portInput.addEventListener('change', async () => {
   try {
     await invoke('set_port', { httpPort: port });
     lastVerifiedConnectionState = null;
+    resetDialBaseline();
     const state = await invoke('get_state');
     if (state.enabled) {
       setLoading(true, t.reloading);
@@ -1424,8 +1476,7 @@ listen('tunnel:status', (data) => {
 
 listen('health:check', (data) => {
   if (!toggle.checked || needsProxyConsent) return;
-  const state = effectiveConnectionState(data);
-  setConn(state === 'connected' ? 'connected' : 'failed', connectionMessage(data));
+  renderConnectionResult(data);
 });
 
 // The backend moved to a free port because the configured one was taken or
