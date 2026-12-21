@@ -7,6 +7,7 @@
 //! exchanges line-delimited JSON requests/responses. See `helper.rs` for the
 //! protocol and the process that performs the privileged work.
 
+#[cfg(target_os = "linux")]
 use super::helper::{HelperEvent, HelperRequest};
 use crate::config::GateConfig;
 
