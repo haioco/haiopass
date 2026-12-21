@@ -340,9 +340,40 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    /// Linux uses WebKitGTK and macOS WKWebView — nothing to pre-flight.
+    /// Linux uses WebKitGTK and macOS WKWebView — no runtime to pre-flight.
+    /// Linux still needs one compatibility default applied before any window
+    /// exists (see `linux_webkit_compat`); macOS needs nothing.
     pub fn preflight() {
         tracing::info!("WebView pre-flight skipped (non-Windows)");
+        #[cfg(target_os = "linux")]
+        linux_webkit_compat();
+    }
+
+    /// WebKitGTK's DMABUF renderer creates an EGL display to composite the
+    /// page. On Ubuntu machines where that fails — no usable GPU/EGL driver
+    /// (VM, NVIDIA/Wayland mismatch, broken Mesa) — WebKit prints
+    /// `Could not create default EGL display: EGL_BAD_PARAMETER. Aborting...`
+    /// and the window stays completely black while the app process keeps
+    /// running (ticket 640b1ce9, v3.3.1 on Ubuntu). Telling users to export
+    /// env vars by hand does not stick: launches from the desktop icon /
+    /// .deb launcher never see them.
+    ///
+    /// So default to the shared-memory renderer here, in-process, before
+    /// GTK/WebKit initialise. Accelerated compositing is also switched off
+    /// as a second guard so no EGL path is attempted at all; this UI is a
+    /// small settings window and does not notice software rendering.
+    /// An explicit user setting (including `0` to opt back in) always wins.
+    #[cfg(target_os = "linux")]
+    fn linux_webkit_compat() {
+        for (key, value) in [
+            ("WEBKIT_DISABLE_DMABUF_RENDERER", "1"),
+            ("WEBKIT_DISABLE_COMPOSITING_MODE", "1"),
+        ] {
+            if std::env::var_os(key).is_none() {
+                std::env::set_var(key, value);
+                tracing::info!("Linux WebKit compat: set {}={}", key, value);
+            }
+        }
     }
 
     pub fn show_native_dialog(title: &str, body: &str) {
