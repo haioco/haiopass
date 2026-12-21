@@ -3,6 +3,21 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
+## 3.3.1 — 2026-12-21
+
+- **Google preset no longer breaks Gemini/Flow:** the one-click "Google web
+  services" direct preset no longer adds `www.google.com`,
+  `googleusercontent.com`, `gstatic.com` or `fonts.googleapis.com` — Google
+  region-checked and image-loaded those from the Iranian IP, producing
+  403 / "not available in your country" while the tunnel was healthy. The
+  "Fix Google AI" card now removes all six tunnel-only hosts, and existing
+  installs are cleaned once on startup (preset revision 3).
+- **Renewed accounts refresh automatically:** after login, session restore
+  or a completed in-app payment, the app re-applies the current portal
+  config (fresh credentials swap into a running tunnel) instead of keeping
+  the previously saved key. A manually pasted config is never replaced
+  silently — the app shows a notice pointing at "Apply to app".
+
 ## 3.3.0 — 2026-12-19
 
 - **Per-app routing:** Settings can now save applications and route only those
