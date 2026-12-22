@@ -10,12 +10,18 @@ fn desktop_file_path() -> PathBuf {
 }
 
 pub fn enable() -> crate::error::Result<()> {
-    let exe = std::env::current_exe()?;
+    // An AppImage runs from a temporary mount (/tmp/.mount_*): that path is
+    // gone after exit, so an autostart entry pointing at it never works
+    // again. The real AppImage path is in $APPIMAGE.
+    let exe = match std::env::var_os("APPIMAGE").filter(|p| std::path::Path::new(p).is_absolute()) {
+        Some(appimage) => PathBuf::from(appimage),
+        None => std::env::current_exe()?,
+    };
     let content = format!(
         r#"[Desktop Entry]
 Type=Application
 Name=HaioBypass
-Exec={} --minimized
+Exec="{}" --minimized
 Hidden=false
 NoDisplay=false
 X-GNOME-Autostart-enabled=true
