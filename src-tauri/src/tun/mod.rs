@@ -29,7 +29,6 @@ pub mod fakeip;
 #[cfg(target_os = "linux")]
 pub mod helper;
 pub mod readiness;
-#[cfg(target_os = "linux")]
 pub mod routes;
 
 /// Command-line switch that turns this executable into the privileged TUN
