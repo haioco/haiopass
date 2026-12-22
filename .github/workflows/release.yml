@@ -32,9 +32,10 @@ jobs:
             config: src-tauri/tauri.win7.conf.json
           # GitHub-hosted macOS runners are capacity constrained: jobs queued
           # for ~15 min without a machine are cancelled before any step runs.
-          # Pin fixed macOS 15 labels (native arm64 / native Intel) instead of
-          # the moving macos-latest (macOS 26) pool, which had no capacity.
-          - platform: macos-15
+          # macOS 15 arm64 had no capacity in 4 attempts; macos-latest
+          # (macOS 26 arm64) acquired a runner earlier, so keep it for arm64
+          # and pin Intel natively to macos-15-intel (which succeeded).
+          - platform: macos-latest
             target: aarch64-apple-darwin
           - platform: macos-15-intel
             target: x86_64-apple-darwin
