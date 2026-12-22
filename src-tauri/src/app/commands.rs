@@ -177,6 +177,17 @@ pub async fn enable_proxy(app_handle: tauri::AppHandle) -> Result<serde_json::Va
                 s.gate_config.as_ref().map(|g| g.server.clone()),
             )
         };
+        // A TUN with no server credentials routes the whole machine into a
+        // tunnel that cannot dial anything: every app flow fails and the app
+        // retries in a tight loop (seen in the field as a flood of "Tunnel is
+        // not connected" lines). Refuse up front instead. Proxy mode may stay
+        // up without credentials because it only fails per request.
+        if gate_config.is_none() {
+            let _ = disable_inner(&app_handle, state.inner()).await;
+            return Err(tun_failure(
+                "Tunnel server credentials are not set — connect to a server first",
+            ));
+        }
         let params = crate::tun::controller::TunStartParams {
             gate: gate_config,
             server_hint: gate_hint,

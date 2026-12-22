@@ -51,7 +51,7 @@ pub fn run_helper_cli(socket_path: String, config_dir: String) -> ! {
 }
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -315,6 +315,25 @@ async fn marked_tcp_connect(addr: SocketAddr) -> std::io::Result<TcpStream> {
 // Gate dialing (same one-retry semantics as the HTTP proxy / SOCKS5 paths).
 // ---------------------------------------------------------------------------
 
+/// Log a per-flow failure at most once a second. A blocked app retries in a
+/// tight loop (one flow per retry), so one debug line per flow can flood the
+/// log with thousands of identical entries in seconds and burn CPU.
+fn throttled_debug(msg: std::fmt::Arguments<'_>) {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 1000
+        && LAST_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::debug!("{msg}");
+    }
+}
+
 async fn current_gate_config(gate: &SharedGateConfig) -> Result<crate::config::GateConfig, String> {
     gate.read()
         .await
@@ -506,7 +525,7 @@ async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
         Dest::Tunnel(host) => match dial_gate_retry(&ctx.gate, &host, port).await {
             Ok(remote) => relay_tcp(&mut stream, remote).await,
             Err(e) => {
-                tracing::debug!("TUN TCP {} -> gate {}:{}: {}", peer, host, port, e);
+                throttled_debug(format_args!("TUN TCP {} -> gate {}:{}: {}", peer, host, port, e));
                 return;
             }
         },
@@ -662,7 +681,7 @@ async fn handle_udp(stream: ipstack::IpStackUdpStream, ctx: Ctx) {
             };
             match dial_udp_retry(&ctx.gate).await {
                 Ok(tunnel) => relay_udp_tunnel(stream, tunnel, frame_addr, peer).await,
-                Err(e) => tracing::debug!("TUN UDP {} -> gate {}: {}", peer, host, e),
+                Err(e) => throttled_debug(format_args!("TUN UDP {} -> gate {}: {}", peer, host, e)),
             }
         }
         Dest::DirectAddr(addr) => match marked_udp_socket(addr)
