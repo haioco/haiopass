@@ -469,49 +469,78 @@ async fn handle_dns_query(query: &[u8], peer_ip: IpAddr, ctx: &Ctx) -> Option<Ve
 // ---------------------------------------------------------------------------
 
 /// Bidirectional TCP relay with an idle timeout (last activity wins), the
-/// same shape as the SOCKS5 relay.
+/// same shape as the SOCKS5 relay. Both directions pump concurrently: the
+/// previous single `select!` loop awaited `write_all` inline in each arm, so
+/// a blocked upload stalled downloads (and vice versa) until the peer
+/// drained, which capped full-duplex throughput badly.
 async fn relay_tcp<A, B>(mut a: A, mut b: B) -> std::io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut a_read, mut a_write) = tokio::io::split(&mut a);
-    let (mut b_read, mut b_write) = tokio::io::split(&mut b);
-    let mut to_b = vec![0u8; STREAM_BUF];
-    let mut to_a = vec![0u8; STREAM_BUF];
+    let (a_read, a_write) = tokio::io::split(&mut a);
+    let (b_read, b_write) = tokio::io::split(&mut b);
     let idle = idle_timeout();
-    loop {
-        let step = tokio::time::timeout(idle, async {
-            tokio::select! {
-                result = a_read.read(&mut to_b) => {
-                    let n = result?;
-                    if n == 0 { return Ok::<bool, std::io::Error>(false); }
-                    b_write.write_all(&to_b[..n]).await?;
-                    crate::traffic::add_sent(n as u64);
-                }
-                result = b_read.read(&mut to_a) => {
-                    let n = result?;
-                    if n == 0 { return Ok::<bool, std::io::Error>(false); }
-                    a_write.write_all(&to_a[..n]).await?;
-                    crate::traffic::add_recv(n as u64);
-                }
-            }
-            Ok::<bool, std::io::Error>(true)
-        })
-        .await;
-        match step {
-            Ok(Ok(true)) => continue,
-            Ok(Ok(false)) => break,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
+    let activity = tokio::sync::Notify::new();
+
+    let outcome: std::io::Result<()> = {
+        let up = pump(a_read, b_write, true, &activity);
+        let down = pump(b_read, a_write, false, &activity);
+        let watch = idle_watch(&activity, idle);
+        tokio::pin!(up, down, watch);
+        tokio::select! {
+            res = &mut up => res,
+            res = &mut down => res,
+            _ = &mut watch => {
                 tracing::debug!("TUN TCP session idle for {:?}, closing", idle);
-                break;
+                Ok(())
             }
         }
-    }
+    };
+    // The pump futures (and their borrows) are gone now; FIN both sides.
     let _ = a.shutdown().await;
     let _ = b.shutdown().await;
-    Ok(())
+    outcome
+}
+
+/// Copy one direction until EOF or error. Every completed chunk posts an
+/// activity permit so the shared idle timer restarts.
+async fn pump<R, W>(
+    mut reader: R,
+    mut writer: W,
+    sent: bool,
+    activity: &tokio::sync::Notify,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; STREAM_BUF];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        writer.write_all(&buf[..n]).await?;
+        if sent {
+            crate::traffic::add_sent(n as u64);
+        } else {
+            crate::traffic::add_recv(n as u64);
+        }
+        activity.notify_one();
+    }
+}
+
+/// Resolve after `idle` without any activity notification.
+async fn idle_watch(activity: &tokio::sync::Notify, idle: Duration) {
+    loop {
+        let sleep = tokio::time::sleep(idle);
+        tokio::pin!(sleep);
+        tokio::select! {
+            _ = &mut sleep => return,
+            _ = activity.notified() => {}
+        }
+    }
 }
 
 async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
@@ -556,22 +585,47 @@ async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
 }
 
 /// One DNS session (client → one resolver). ipstack keys the session by the
-/// 4-tuple, so every datagram here goes to the same resolver:53.
-async fn dns_session(mut stream: ipstack::IpStackUdpStream, peer_ip: IpAddr, ctx: Ctx) {
+/// 4-tuple, so every datagram here goes to the same resolver:53. Queries are
+/// answered/forwarded concurrently: systemd-resolved multiplexes concurrent
+/// lookups over one socket, and handling them serially made every query wait
+/// behind the previous upstream RTT (up to the full 5 s timeout on a lost
+/// datagram).
+async fn dns_session(stream: ipstack::IpStackUdpStream, peer_ip: IpAddr, ctx: Ctx) {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let write_task = tokio::spawn(async move {
+        while let Some(resp) = rx.recv().await {
+            // Single write = single packet. write_all would split an oversized
+            // response into extra packets (ipstack truncates per packet).
+            if writer.write(&resp).await.is_err() {
+                break;
+            }
+        }
+    });
+    // Bound the number of in-flight upstream lookups per client session.
+    let permits = Arc::new(tokio::sync::Semaphore::new(32));
     let mut buf = vec![0u8; UDP_BUF];
     loop {
-        let n = match stream.read(&mut buf).await {
-            Ok(0) => break,
+        let n = match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
             Ok(n) => n,
-            Err(_) => break,
         };
-        let Some(resp) = handle_dns_query(&buf[..n], peer_ip, &ctx).await else {
-            continue;
+        let query = buf[..n].to_vec();
+        let ctx = ctx.clone();
+        let tx = tx.clone();
+        let permits = permits.clone();
+        let Ok(permit) = permits.clone().acquire_owned().await else {
+            break;
         };
-        // Single write = single packet. write_all would split an oversized
-        // response into extra packets (ipstack truncates per packet).
-        let _ = stream.write(&resp).await;
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Some(resp) = handle_dns_query(&query, peer_ip, &ctx).await {
+                let _ = tx.send(resp).await;
+            }
+        });
     }
+    drop(tx);
+    let _ = write_task.await;
 }
 
 /// UDP relay through an open gate UDP session. Destination frames carry the
@@ -749,7 +803,15 @@ fn ipstack_config() -> ipstack::IpStackConfig {
         .expect("1500 is a valid MTU");
     let mut tcp_config = ipstack::TcpConfig::default();
     tcp_config.options = Some(vec![ipstack::TcpOptions::MaximumSegmentSize(1460)]);
-    tcp_config.max_unacked_bytes = 256 * 1024;
+    // ipstack defaults to a 16 KiB receive buffer and 16 KiB unacked limit.
+    // The stack terminates the app's TCP connection locally, but the receive
+    // buffer also bounds the advertised window (16 KiB → window scale 0) and
+    // the data channel holds only two 8 KiB chunks: with the relay feeding
+    // real network latency the window closes constantly and every refill
+    // costs a local ACK/window-update round trip. Larger buffers advertise a
+    // scaled window and keep a full pipe.
+    tcp_config.read_buffer_size = 256 * 1024;
+    tcp_config.max_unacked_bytes = 512 * 1024;
     config.with_tcp_config(tcp_config);
     config.udp_timeout(Duration::from_secs(120));
     config
@@ -1120,5 +1182,44 @@ mod tests {
         stop_flag.store(true, Ordering::Relaxed);
         stop.notify_waiters();
         handle.abort();
+    }
+
+    /// Full-duplex relay: both directions must make progress at once.
+    /// (The old serialized select stalled one side while the other's
+    /// write_all was blocked.)
+    #[tokio::test]
+    async fn relay_tcp_moves_both_directions_concurrently() {
+        let (c, a) = tokio::io::duplex(8 * 1024);
+        let (b, s) = tokio::io::duplex(8 * 1024);
+        let (mut cr, mut cw) = tokio::io::split(c);
+        let (mut sr, mut sw) = tokio::io::split(s);
+        let relay = tokio::spawn(relay_tcp(a, b));
+
+        let up = vec![0xA5u8; 96 * 1024];
+        let down = vec![0x5Au8; 96 * 1024];
+        let mut got_up = vec![0u8; up.len()];
+        let mut got_down = vec![0u8; down.len()];
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                async {
+                    cw.write_all(&up).await?;
+                    cw.flush().await
+                },
+                async {
+                    sw.write_all(&down).await?;
+                    sw.flush().await
+                },
+                sr.read_exact(&mut got_up),
+                cr.read_exact(&mut got_down),
+            )
+        })
+        .await
+        .expect("full-duplex relay stalled")
+        .expect("relay I/O failed");
+
+        assert_eq!(got_up, up);
+        assert_eq!(got_down, down);
+        relay.abort();
     }
 }

@@ -125,6 +125,12 @@ fn first_nameserver(path: &str, skip_stub: bool) -> Option<Ipv4Addr> {
                 if skip_stub && ip == Ipv4Addr::new(127, 0, 0, 53) {
                     continue;
                 }
+                // Never forward to our own TUN gateway: systemd-resolved lists
+                // per-link DNS (haio0's TUN_ADDR) in its resolv.conf and a
+                // marked socket to it would loop every forwarded query.
+                if ip == TUN_ADDR || ip.is_unspecified() {
+                    continue;
+                }
                 return Some(ip);
             }
         }
@@ -138,8 +144,11 @@ fn first_nameserver(path: &str, skip_stub: bool) -> Option<Ipv4Addr> {
 /// falling back to the first entry in /etc/resolv.conf read *before* the
 /// takeover. `None` when unreadable.
 pub fn resolv_conf_server() -> Option<Ipv4Addr> {
+    // Skip the systemd-resolved stub in both files: forwarding a query to
+    // 127.0.0.53 makes resolved ask our TUN gateway again — an endless DNS
+    // loop that shows up as every lookup timing out.
     first_nameserver("/run/systemd/resolve/resolv.conf", true)
-        .or_else(|| first_nameserver(RESOLV_CONF, false))
+        .or_else(|| first_nameserver(RESOLV_CONF, true))
 }
 
 /// True when the contents of /etc/resolv.conf point at systemd-resolved's
