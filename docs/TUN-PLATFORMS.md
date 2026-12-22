@@ -63,5 +63,6 @@ src-tauri/src/tun/
   `IP_UNICAST_IF` / `IP_BOUND_IF` argument building.
 - CI: the Platform matrix workflow compiles every target on push; the
   Release workflow builds the bundles on a tag.
-- Live: Linux on the dev laptop; Windows/macOS need a real machine (or a VM)
-  from the user before the beta is announced as multi-platform.
+- Live: Linux on the dev laptop; Windows can be tested on the Windows VM on
+  HaioFlash (the superapp VM, per the user); macOS still needs a real machine
+  before the beta is announced as multi-platform.
