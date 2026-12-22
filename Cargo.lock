@@ -1683,7 +1683,7 @@ dependencies = [
 
 [[package]]
 name = "haio-bypass"
-version = "3.4.0-2"
+version = "3.4.0-3"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
