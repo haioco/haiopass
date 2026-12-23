@@ -878,9 +878,13 @@ fn ipstack_config() -> ipstack::IpStackConfig {
     config
         .mtu(1500)
         .expect("1500 is a valid MTU");
-    // macOS utun carries a 4-byte address-family header on every packet;
-    // Linux tun and WinTun deliver raw IP packets.
-    config.packet_information = cfg!(target_os = "macos");
+    // Keep ipstack on raw IP packets. The macOS utun's 4-byte address-family
+    // header is already stripped/prepended by the tun crate's posix reader
+    // and writer when PlatformConfig::packet_information is enabled, so
+    // asking ipstack for packet_information too double-encodes every packet
+    // (macOS TUN saw packets with an extra 4 bytes -> health probes and DNS
+    // failed -> "Tunnel server unreachable").
+    config.packet_information = false;
     let mut tcp_config = ipstack::TcpConfig::default();
     tcp_config.options = Some(vec![ipstack::TcpOptions::MaximumSegmentSize(1460)]);
     // ipstack defaults to a 16 KiB receive buffer and 16 KiB unacked limit.
@@ -1040,8 +1044,9 @@ impl TunService {
             let mut tun_config = tun::Configuration::default();
             tun_config.tun_name(routes::TUN_NAME).mtu(1500);
             tun_config.platform_config(|p| {
-                // utun always carries the 4-byte address-family header; let
-                // ipstack see the same framing and manage routing ourselves.
+                // utun always carries the 4-byte address-family header; the
+                // tun crate's posix reader/writer strips and prepends it, so
+                // ipstack sees raw IP packets (packet_information false).
                 p.packet_information(true);
                 p.enable_routing(false);
             });
