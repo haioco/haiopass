@@ -183,10 +183,8 @@ fn clear_dns() {
     let _ = run_script("scutil", &format!("remove {DNS_KEY}\nquit\n"));
 }
 
-fn add_route(args: &[&str], saved: &mut SavedRoutes) -> Result<(), String> {
+fn add_route(args: &[&str]) -> Result<(), String> {
     if let Err(e) = run("route", args) {
-        // A half-applied failure rolls back everything recorded so far.
-        let _ = saved;
         return Err(e);
     }
     Ok(())
@@ -246,15 +244,15 @@ fn apply_inner(saved: &mut SavedRoutes) -> Result<(), String> {
     if let Some(gate_ip) = saved.gate_ip {
         let host = gate_ip.to_string();
         match saved.orig_gateway {
-            Some(gw) => add_route(&["add", "-host", &host, &gw.to_string()], saved)?,
-            None => add_route(&["add", "-host", &host, "-interface", &saved.orig_device], saved)?,
+            Some(gw) => add_route(&["add", "-host", &host, &gw.to_string()])?,
+            None => add_route(&["add", "-host", &host, "-interface", &saved.orig_device])?,
         }
     }
 
     // 2. Two /1 routes: more specific than the physical default, so all
     // ordinary traffic enters the TUN without replacing the default.
-    add_route(&["add", "-net", "0.0.0.0/1", "-interface", tun], saved)?;
-    if let Err(e) = add_route(&["add", "-net", "128.0.0.0/1", "-interface", tun], saved) {
+    add_route(&["add", "-net", "0.0.0.0/1", "-interface", tun])?;
+    if let Err(e) = add_route(&["add", "-net", "128.0.0.0/1", "-interface", tun]) {
         run_best("route", &["delete", "-net", "0.0.0.0/1", "-interface", tun]);
         return Err(e);
     }

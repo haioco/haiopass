@@ -202,7 +202,7 @@ fn marked_tcp_connect_blocking(addr: SocketAddr) -> std::io::Result<std::net::Tc
             ))
         }
     };
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0) };
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -211,6 +211,11 @@ fn marked_tcp_connect_blocking(addr: SocketAddr) -> std::io::Result<std::net::Tc
         unsafe { libc::close(fd) };
         e
     };
+    // SOCK_NONBLOCK is Linux-only; set O_NONBLOCK with fcntl so the same
+    // non-blocking connect flow works on macOS too.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        return Err(close_on_err(std::io::Error::last_os_error()));
+    }
     routes::pin_socket(fd).map_err(close_on_err)?;
     let mut sockaddr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     sockaddr.sin_family = libc::AF_INET as libc::sa_family_t;
@@ -304,7 +309,7 @@ fn marked_tcp_connect_blocking(addr: SocketAddr) -> std::io::Result<std::net::Tc
         unsafe { closesocket(s) };
         e
     };
-    routes::pin_socket(s as u64).map_err(close_err)?;
+    routes::pin_socket(s as _).map_err(close_err)?;
     let one: u32 = 1;
     if unsafe { ioctlsocket(s, FIONBIO, &one as *const u32 as *mut u32) } != 0 {
         return Err(close_err(last_wsa_error()));
