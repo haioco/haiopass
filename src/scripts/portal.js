@@ -935,8 +935,9 @@ async function loadAll(options = {}) {
 // credentials and swaps them into a running tunnel in place.
 //
 // Rules: never clobber a manually pasted config silently (notice only);
-// auto-apply only with exactly one eligible account, or when the caller
-// names the account that was just paid for.
+// auto-apply the active HaioGate account even if it is still eligible —
+// renewal keeps the same account id while rotating its password — and follow
+// a sole active replacement when the previously applied account is gone.
 let configRefreshInFlight = false;
 let manualConfigNoticed = false;
 
@@ -949,15 +950,20 @@ async function refreshActiveConfig({ forceAccountId = null } = {}) {
   let targetId = null;
   if (forceAccountId && eligible.some((a) => a.id === forceAccountId)) {
     targetId = forceAccountId;
-  } else if (
-    activeConfigSource === 'haiogate' &&
-    activeConfigAccountId &&
-    !eligible.some((a) => a.id === activeConfigAccountId) &&
-    eligible.length === 1
-  ) {
-    // The applied account was renewed/replaced server-side; exactly one
-    // active replacement exists, so follow it instead of connecting dead.
-    targetId = eligible[0].id;
+  } else if (activeConfigSource === 'haiogate') {
+    if (
+      activeConfigAccountId &&
+      eligible.some((a) => a.id === activeConfigAccountId)
+    ) {
+      // Same active account id can still carry a new password after a
+      // panel-side renewal; re-apply so the saved config gets fresh
+      // credentials instead of keeping the revoked one.
+      targetId = activeConfigAccountId;
+    } else if (eligible.length === 1) {
+      // The applied account was renewed/replaced server-side; exactly one
+      // active replacement exists, so follow it instead of connecting dead.
+      targetId = eligible[0].id;
+    }
   } else if (activeConfigSource !== 'haiogate') {
     if (!window.appHasConfig && eligible.length === 1) {
       targetId = eligible[0].id;
@@ -970,7 +976,7 @@ async function refreshActiveConfig({ forceAccountId = null } = {}) {
   if (!targetId) return;
   configRefreshInFlight = true;
   try {
-    await applyConfig(targetId, null);
+    await applyConfig(targetId, null, { silent: true });
   } finally {
     configRefreshInFlight = false;
   }
@@ -1545,7 +1551,7 @@ function renderDeviceCard(body, detail) {
   body.appendChild(card);
 }
 
-async function applyConfig(accountId, container) {
+async function applyConfig(accountId, container, options = {}) {
   if (!accountId) return;
   // A locked credential cannot be applied from a URL: enrollment is the only
   // path that installs the certificate and the current password.
@@ -1564,7 +1570,7 @@ async function applyConfig(accountId, container) {
     await invoke('portal_apply_config', { accountId });
     activeConfigSource = 'haiogate';
     activeConfigAccountId = accountId;
-    toast(t('hgApplySuccess'));
+    if (!options.silent) toast(t('hgApplySuccess'));
     if (typeof window.appConfigChanged === 'function') {
       await window.appConfigChanged({ source: 'haiogate', accountId });
     }
