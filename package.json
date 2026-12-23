@@ -1,7 +1,7 @@
 {
   "name": "HaioBypass",
   "private": true,
-  "version": "3.4.0-6",
+  "version": "3.4.0-7",
   "type": "module",
   "scripts": {
     "dev": "vite",
