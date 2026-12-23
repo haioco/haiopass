@@ -52,6 +52,13 @@ winreg = "0.52"
 # Native Windows Credential Manager. Without this feature keyring falls back to
 # its in-process mock store and tokens would not survive a restart.
 keyring = { version = "3", features = ["windows-native"] }
+# IP_UNICAST_IF socket pinning + ShellExecuteW (UAC helper launch) + IsUserAnAdmin.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Secret Service (GNOME Keyring / KWallet bridge) with a pure-Rust crypto
@@ -64,6 +71,8 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
+# IP_BOUND_IF socket pinning, geteuid/if_nametoindex and Unix signal helpers.
+libc = "0.2"
 
 [dev-dependencies]
 # Test-only packet crafting for the ipstack-over-duplex TUN engine test.

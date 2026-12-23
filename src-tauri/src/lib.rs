@@ -52,7 +52,8 @@ pub fn run() {
     if std::env::args().nth(1).as_deref() == Some(tun::HELPER_ARG) {
         let socket = std::env::args().nth(2).unwrap_or_default();
         let config_dir = std::env::args().nth(3).unwrap_or_default();
-        tun::run_helper_cli(socket, config_dir);
+        let token = std::env::args().nth(4).filter(|t| !t.is_empty());
+        tun::run_helper_cli(socket, config_dir, token);
     }
     eprintln!("[HaioBypass] Starting application...");
     let _ = tracing_subscriber::fmt()

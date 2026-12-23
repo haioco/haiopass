@@ -26,7 +26,6 @@
 pub mod controller;
 pub mod dns;
 pub mod fakeip;
-#[cfg(target_os = "linux")]
 pub mod helper;
 pub mod readiness;
 pub mod routes;
@@ -36,18 +35,10 @@ pub mod routes;
 /// starts so the helper never touches the GUI or the single-instance plugin.
 pub const HELPER_ARG: &str = "--tun-helper";
 
-/// Entry point for `--tun-helper <socket-path> <config-dir>`. Never returns.
-pub fn run_helper_cli(socket_path: String, config_dir: String) -> ! {
-    #[cfg(target_os = "linux")]
-    {
-        helper::run_cli(socket_path, config_dir)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (socket_path, config_dir);
-        eprintln!("tunnel helper is only available on Linux in this release");
-        std::process::exit(1);
-    }
+/// Entry point for `--tun-helper <socket-or-addr> <config-dir> [token]`.
+/// Never returns.
+pub fn run_helper_cli(socket_path: String, config_dir: String, token: Option<String>) -> ! {
+    helper::run_cli(socket_path, config_dir, token)
 }
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -171,24 +162,6 @@ fn upstream_for(peer_ip: IpAddr, fallback: Option<Ipv4Addr>) -> Ipv4Addr {
 // sockets are unmarked and rely on the /32 gate exception route.
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
-fn set_mark(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
-    let mark: u32 = routes::MARK;
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_MARK,
-            &mark as *const u32 as *const libc::c_void,
-            std::mem::size_of::<u32>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// Create a connected UDP socket to `addr`, marked (Linux) so replies and
 /// requests bypass the TUN default route.
 fn marked_udp_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
@@ -197,15 +170,18 @@ fn marked_udp_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
         SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
     };
     let sock = std::net::UdpSocket::bind(bind)?;
-    #[cfg(target_os = "linux")]
+    // Pin the socket to the physical uplink before connect. Linux uses
+    // SO_MARK + policy routing; macOS uses IP_BOUND_IF; Windows uses
+    // IP_UNICAST_IF. Without it this socket loops back into the TUN.
+    #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        if let Err(e) = set_mark(sock.as_raw_fd()) {
-            // Without the mark this socket loops into the TUN and the flow
-            // dies slowly; fail fast instead so the caller drops only this
-            // session instead of spinning a loop.
-            return Err(e);
-        }
+        routes::pin_socket(sock.as_raw_fd())?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        routes::pin_socket(sock.as_raw_socket())?;
     }
     sock.connect(addr)?;
     // Every caller hands this to tokio's UdpSocket::from_std, which refuses
@@ -214,7 +190,7 @@ fn marked_udp_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     Ok(sock)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn marked_tcp_connect_blocking(addr: SocketAddr) -> std::io::Result<std::net::TcpStream> {
     use std::os::unix::io::FromRawFd;
     let ip = match addr.ip() {
@@ -235,7 +211,7 @@ fn marked_tcp_connect_blocking(addr: SocketAddr) -> std::io::Result<std::net::Tc
         unsafe { libc::close(fd) };
         e
     };
-    set_mark(fd).map_err(close_on_err)?;
+    routes::pin_socket(fd).map_err(close_on_err)?;
     let mut sockaddr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     sockaddr.sin_family = libc::AF_INET as libc::sa_family_t;
     sockaddr.sin_port = addr.port().to_be();
@@ -293,19 +269,115 @@ fn marked_tcp_connect_blocking(addr: SocketAddr) -> std::io::Result<std::net::Tc
     Ok(stream)
 }
 
+#[cfg(windows)]
+fn last_wsa_error() -> std::io::Error {
+    use windows_sys::Win32::Networking::WinSock::WSAGetLastError;
+    std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+}
+
+/// Windows raw connect: create the socket, bind it to the physical uplink
+/// with IP_UNICAST_IF, then non-blocking connect with a 10 s wait.
+#[cfg(windows)]
+fn marked_tcp_connect_blocking(addr: SocketAddr) -> std::io::Result<std::net::TcpStream> {
+    use std::os::windows::io::{FromRawSocket, RawSocket};
+    use windows_sys::Win32::Networking::WinSock::{
+        closesocket, connect, getsockopt, ioctlsocket, socket, WSAPoll, WSAStartup, ADDRESS_FAMILY,
+        AF_INET, FIONBIO, IN_ADDR, IN_ADDR_0, IPPROTO_TCP, POLLWRNORM, SOCKADDR, SOCKADDR_IN,
+        SOCK_STREAM, SO_ERROR, SOL_SOCKET, WSADATA, WSAPOLLFD, WSAEWOULDBLOCK, WSAEINPROGRESS,
+        SOCKET,
+    };
+    let IpAddr::V4(ip) = addr.ip() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "marked TCP connect is IPv4-only",
+        ));
+    };
+    let mut wsa: WSADATA = unsafe { std::mem::zeroed() };
+    if unsafe { WSAStartup(0x0202, &mut wsa) } != 0 {
+        return Err(last_wsa_error());
+    }
+    let s: SOCKET = unsafe { socket(AF_INET as i32, SOCK_STREAM, IPPROTO_TCP) };
+    if s == usize::MAX {
+        return Err(last_wsa_error());
+    }
+    let close_err = |e: std::io::Error| {
+        unsafe { closesocket(s) };
+        e
+    };
+    routes::pin_socket(s as u64).map_err(close_err)?;
+    let one: u32 = 1;
+    if unsafe { ioctlsocket(s, FIONBIO, &one as *const u32 as *mut u32) } != 0 {
+        return Err(close_err(last_wsa_error()));
+    }
+    let mut sa: SOCKADDR_IN = unsafe { std::mem::zeroed() };
+    sa.sin_family = AF_INET as ADDRESS_FAMILY;
+    sa.sin_port = addr.port().to_be();
+    sa.sin_addr = IN_ADDR {
+        S_un: IN_ADDR_0 {
+            S_addr: u32::from(ip).to_be(),
+        },
+    };
+    let rc = unsafe {
+        connect(
+            s,
+            &sa as *const SOCKADDR_IN as *const SOCKADDR,
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+        )
+    };
+    if rc != 0 {
+        let err = last_wsa_error();
+        let code = err.raw_os_error();
+        if code != Some(WSAEWOULDBLOCK as i32) && code != Some(WSAEINPROGRESS as i32) {
+            return Err(close_err(err));
+        }
+        let mut pfd = WSAPOLLFD {
+            fd: s,
+            events: POLLWRNORM,
+            revents: 0,
+        };
+        let prc = unsafe { WSAPoll(&mut pfd, 1, 10_000) };
+        if prc == 0 {
+            return Err(close_err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timed out",
+            )));
+        }
+        if prc < 0 {
+            return Err(close_err(last_wsa_error()));
+        }
+        let mut so_error: i32 = 0;
+        let mut len = std::mem::size_of::<i32>() as i32;
+        if unsafe {
+            getsockopt(
+                s,
+                SOL_SOCKET,
+                SO_ERROR,
+                &mut so_error as *mut i32 as *mut u8,
+                &mut len,
+            )
+        } != 0
+        {
+            return Err(close_err(last_wsa_error()));
+        }
+        if so_error != 0 {
+            return Err(close_err(std::io::Error::from_raw_os_error(so_error)));
+        }
+    }
+    let stream = unsafe { std::net::TcpStream::from_raw_socket(s as RawSocket) };
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
 async fn marked_tcp_connect(addr: SocketAddr) -> std::io::Result<TcpStream> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(unix, windows))]
     {
         let joined = tokio::task::spawn_blocking(move || marked_tcp_connect_blocking(addr)).await;
         let std_stream = joined.map_err(|e| {
             std::io::Error::new(std::io::ErrorKind::Other, format!("connect task failed: {e}"))
         })??;
-        // from_std sets the stream nonblocking itself; be explicit anyway is
-        // not possible post-conversion, and tokio requires it beforehand —
-        // our blocking socket was created SOCK_NONBLOCK, so this is safe.
         TcpStream::from_std(std_stream)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(unix, windows)))]
     {
         TcpStream::connect(addr).await
     }
@@ -801,6 +873,9 @@ fn ipstack_config() -> ipstack::IpStackConfig {
     config
         .mtu(1500)
         .expect("1500 is a valid MTU");
+    // macOS utun carries a 4-byte address-family header on every packet;
+    // Linux tun and WinTun deliver raw IP packets.
+    config.packet_information = cfg!(target_os = "macos");
     let mut tcp_config = ipstack::TcpConfig::default();
     tcp_config.options = Some(vec![ipstack::TcpOptions::MaximumSegmentSize(1460)]);
     // ipstack defaults to a 16 KiB receive buffer and 16 KiB unacked limit.
@@ -863,12 +938,37 @@ where
     })
 }
 
+async fn resolve_gate_ip(gate_server_hint: Option<String>) -> Option<Ipv4Addr> {
+    let hint = gate_server_hint?.trim().to_string();
+    if hint.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = hint.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        };
+    }
+    let resolved = tokio::net::lookup_host((hint.as_str(), 443))
+        .await
+        .map(|addrs| addrs.collect::<Vec<_>>());
+    match resolved {
+        Ok(addrs) => addrs.iter().find_map(|a| match a.ip() {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        }),
+        Err(e) => {
+            tracing::warn!("TUN: cannot resolve gate server {} ({})", hint, e);
+            None
+        }
+    }
+}
+
 /// Live TUN service: the engine task plus the routing state to undo on stop.
 pub struct TunService {
     handle: Option<JoinHandle<()>>,
     stop_flag: Arc<AtomicBool>,
     stop: Arc<Notify>,
-    #[cfg(target_os = "linux")]
     saved: Option<routes::SavedRoutes>,
 }
 
@@ -883,95 +983,145 @@ impl TunService {
         gate: SharedGateConfig,
         gate_server_hint: Option<String>,
     ) -> Result<Self, String> {
-        #[cfg(target_os = "linux")]
-        {
-            Self::start_linux(router, gate, gate_server_hint).await
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (router, gate, gate_server_hint);
-            Err("tunnel mode is only available on Linux in this release".to_string())
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn start_linux(
-        router: Arc<DomainRouter>,
-        gate: SharedGateConfig,
-        gate_server_hint: Option<String>,
-    ) -> Result<Self, String> {
-        // Resolve the gate IP before touching routes (DNS still normal).
-        let gate_ip = match gate_server_hint.as_deref() {
-            Some(hint) if !hint.trim().is_empty() => {
-                let hint = hint.trim();
-                if let Ok(ip) = hint.parse::<IpAddr>() {
-                    match ip {
-                        IpAddr::V4(v4) => Some(v4),
-                        IpAddr::V6(_) => None,
-                    }
-                } else {
-                    match tokio::net::lookup_host((hint, 443)).await {
-                        Ok(mut addrs) => addrs.find_map(|a| match a.ip() {
-                            IpAddr::V4(v4) => Some(v4),
-                            IpAddr::V6(_) => None,
-                        }),
-                        Err(e) => {
-                            tracing::warn!("TUN: cannot resolve gate server {} ({})", hint, e);
-                            None
-                        }
-                    }
-                }
-            }
-            _ => None,
-        };
-
-        let mut tun_config = tun::Configuration::default();
-        tun_config
-            .tun_name(routes::TUN_NAME)
-            .address(routes::TUN_DEVICE_ADDR)
-            .netmask(routes::TUN_NETMASK)
-            .mtu(1500)
-            .up();
-        tun_config.platform_config(|p| {
-            // Never exit the process on missing privileges: let creation
-            // fail with an error the UI can show instead.
-            p.ensure_root_privileges(false);
-        });
-        let device = tun::create_as_async(&tun_config).map_err(|e| {
-            format!(
-                "cannot create TUN device {} ({}) — tunnel mode needs administrator/root privileges",
-                routes::TUN_NAME, e
-            )
-        })?;
-
-        // Read the upstream resolver before apply() rewrites /etc/resolv.conf.
+        let gate_ip = resolve_gate_ip(gate_server_hint).await;
         let upstream_dns = routes::resolv_conf_server();
 
-        // Routes after the device exists; on failure the device drops here
-        // and the interface goes away with it.
-        let saved = routes::apply(gate_ip)?;
-        tracing::info!(
-            "TUN mode up: {} ({}/30), gate exception {:?}",
-            routes::TUN_NAME,
-            routes::TUN_ADDR,
-            gate_ip
-        );
+        #[cfg(target_os = "linux")]
+        {
+            let mut tun_config = tun::Configuration::default();
+            tun_config
+                .tun_name(routes::TUN_NAME)
+                .address(routes::TUN_DEVICE_ADDR)
+                .netmask(routes::TUN_NETMASK)
+                .mtu(1500)
+                .up();
+            tun_config.platform_config(|p| {
+                // Never exit the process on missing privileges: let creation
+                // fail with an error the UI can show instead.
+                p.ensure_root_privileges(false);
+            });
+            let device = tun::create_as_async(&tun_config).map_err(|e| {
+                format!(
+                    "cannot create TUN device {} ({}) — tunnel mode needs administrator/root privileges",
+                    routes::TUN_NAME, e
+                )
+            })?;
+            let saved = routes::apply(routes::TUN_NAME, gate_ip)?;
+            tracing::info!(
+                "TUN mode up: {} ({}/30), gate exception {:?}",
+                routes::TUN_NAME,
+                routes::TUN_ADDR,
+                gate_ip
+            );
+            let ctx = Ctx {
+                router,
+                gate,
+                pool: Arc::new(FakeIpPool::default()),
+                upstream_dns,
+            };
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(Notify::new());
+            let handle = spawn_engine(device, ctx, stop_flag.clone(), stop.clone());
+            return Ok(Self {
+                handle: Some(handle),
+                stop_flag,
+                stop,
+                saved: Some(saved),
+            });
+        }
 
-        let ctx = Ctx {
-            router,
-            gate,
-            pool: Arc::new(FakeIpPool::default()),
-            upstream_dns,
-        };
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(Notify::new());
-        let handle = spawn_engine(device, ctx, stop_flag.clone(), stop.clone());
-        Ok(Self {
-            handle: Some(handle),
-            stop_flag,
-            stop,
-            saved: Some(saved),
-        })
+        #[cfg(target_os = "macos")]
+        {
+            let mut tun_config = tun::Configuration::default();
+            tun_config.tun_name(routes::TUN_NAME).mtu(1500);
+            tun_config.platform_config(|p| {
+                // utun always carries the 4-byte address-family header; let
+                // ipstack see the same framing and manage routing ourselves.
+                p.packet_information(true);
+                p.enable_routing(false);
+            });
+            let device = tun::create_as_async(&tun_config).map_err(|e| {
+                format!(
+                    "cannot create utun device ({}) — tunnel mode needs administrator privileges",
+                    e
+                )
+            })?;
+            let tun_name = {
+                use tun::AbstractDevice;
+                device
+                    .tun_name()
+                    .map_err(|e| format!("cannot read utun interface name: {e}"))?
+            };
+            let saved = routes::apply(&tun_name, gate_ip)?;
+            tracing::info!(
+                "TUN mode up: {} ({}/30), gate exception {:?}",
+                tun_name,
+                routes::TUN_ADDR,
+                gate_ip
+            );
+            let ctx = Ctx {
+                router,
+                gate,
+                pool: Arc::new(FakeIpPool::default()),
+                upstream_dns,
+            };
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(Notify::new());
+            let handle = spawn_engine(device, ctx, stop_flag.clone(), stop.clone());
+            return Ok(Self {
+                handle: Some(handle),
+                stop_flag,
+                stop,
+                saved: Some(saved),
+            });
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let dll = routes::wintun_path()?;
+            let mut tun_config = tun::Configuration::default();
+            tun_config.tun_name(routes::TUN_NAME).mtu(1500).metric(1);
+            tun_config.platform_config(|p| {
+                p.wintun_file(dll.as_os_str().to_os_string());
+                // Address/routes/DNS are configured by routes::apply, so the
+                // adapter may not have an IPv4 interface yet.
+                p.wait_for_interfaces(false, false, Duration::from_secs(5));
+            });
+            let device = tun::create_as_async(&tun_config).map_err(|e| {
+                format!(
+                    "cannot create Wintun adapter {} ({}) — tunnel mode needs administrator privileges",
+                    routes::TUN_NAME, e
+                )
+            })?;
+            let saved = routes::apply(routes::TUN_NAME, gate_ip)?;
+            tracing::info!(
+                "TUN mode up: {} ({}/30), gate exception {:?}",
+                routes::TUN_NAME,
+                routes::TUN_ADDR,
+                gate_ip
+            );
+            let ctx = Ctx {
+                router,
+                gate,
+                pool: Arc::new(FakeIpPool::default()),
+                upstream_dns,
+            };
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(Notify::new());
+            let handle = spawn_engine(device, ctx, stop_flag.clone(), stop.clone());
+            return Ok(Self {
+                handle: Some(handle),
+                stop_flag,
+                stop,
+                saved: Some(saved),
+            });
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (router, gate, upstream_dns, gate_ip);
+            Err("tunnel mode is not available on this platform".to_string())
+        }
     }
 
     /// Stop the engine task, then restore the original routing layout.
@@ -985,7 +1135,6 @@ impl TunService {
             handle.abort();
             let _ = handle.await;
         }
-        #[cfg(target_os = "linux")]
         if let Some(saved) = self.saved.take() {
             routes::restore(&saved)?;
         }
@@ -996,14 +1145,7 @@ impl TunService {
 /// Best-effort cleanup of routing left behind by a crashed run. Called from
 /// the crash-sentinel paths in `lib.rs`; synchronous on purpose.
 pub fn cleanup_stale_routes() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        routes::cleanup_stale()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Ok(())
-    }
+    routes::cleanup_stale()
 }
 
 #[cfg(test)]

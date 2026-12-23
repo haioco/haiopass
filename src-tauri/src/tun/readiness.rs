@@ -24,31 +24,65 @@ pub fn parse_euid(status: &str) -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn proc_status() -> Option<String> {
-    std::fs::read_to_string("/proc/self/status").ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn proc_status() -> Option<String> {
-    None
-}
-
-pub fn is_elevated() -> bool {
-    match proc_status().and_then(|s| parse_euid(&s)) {
+fn is_elevated_platform() -> bool {
+    match std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| parse_euid(&s))
+    {
         Some(uid) => uid == 0,
         None => false,
     }
 }
 
+#[cfg(target_os = "macos")]
+fn is_elevated_platform() -> bool {
+    // macOS has no capability bits: root (euid 0) is what creates utun
+    // devices and changes routes/DNS, and it is what the helper runs as.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(windows)]
+fn is_elevated_platform() -> bool {
+    use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
+    // Non-zero when the current process has an elevated token. Matches the
+    // UAC ("runas") elevation the helper is launched with.
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn is_elevated_platform() -> bool {
+    false
+}
+
+pub fn is_elevated() -> bool {
+    is_elevated_platform()
+}
+
 pub fn cap_net_admin() -> bool {
-    match proc_status().and_then(|s| parse_cap_eff(&s)) {
-        Some(caps) => caps & (CAP_NET_ADMIN_BIT as u64) != 0,
-        None => false,
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| parse_cap_eff(&s))
+        {
+            Some(caps) => caps & (CAP_NET_ADMIN_BIT as u64) != 0,
+            None => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Windows/macOS gate the same operations behind the elevated token
+        // itself; there is no separate capability mask to inspect.
+        is_elevated_platform()
     }
 }
 
 pub fn tun_supported() -> bool {
-    cfg!(target_os = "linux")
+    cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))
 }
 
 #[cfg(test)]

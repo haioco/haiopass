@@ -41,6 +41,25 @@ pub const TUN_NETMASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 252);
 pub const TABLE: u32 = 100;
 pub const MARK: u32 = 1;
 
+/// Pin an engine-owned socket to the original routing table via SO_MARK=1
+/// so its traffic bypasses the TUN default route (ip rule → table 100).
+pub fn pin_socket(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    let mark: u32 = MARK;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            &mark as *const u32 as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 const STATE_FILE: &str = "tun-routes.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,7 +298,7 @@ fn restore_resolv(saved: &SavedRoutes) -> Result<(), String> {
 
 /// Apply the TUN routing layout. On failure every step already applied is
 /// rolled back before the error is returned.
-pub fn apply(gate_ip: Option<Ipv4Addr>) -> Result<SavedRoutes, String> {
+pub fn apply(_tun_name: &str, gate_ip: Option<Ipv4Addr>) -> Result<SavedRoutes, String> {
     let shown = run_ip(&["route", "show", "default"])?;
     let (gateway, device) = parse_default(&shown);
     let (Some(gateway), Some(device)) = (gateway, device) else {
