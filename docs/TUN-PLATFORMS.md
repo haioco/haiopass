@@ -1,6 +1,6 @@
 # TUN mode on every desktop platform
 
-Status: plan. The v3.4.0-3 beta ships TUN on Linux only; on Windows and macOS
+Status: plan. The v3.4.0-4 beta ships TUN on Linux only; on Windows and macOS
 `TunService::start` refuses with a clear error and proxy mode keeps working.
 
 ## Why it is Linux-only today
