@@ -812,6 +812,13 @@ fn ipstack_config() -> ipstack::IpStackConfig {
     // scaled window and keep a full pipe.
     tcp_config.read_buffer_size = 256 * 1024;
     tcp_config.max_unacked_bytes = 512 * 1024;
+    // Default is 60 s and fires a TCP RST even when the connection is
+    // healthy: a request whose response takes longer than a minute to start
+    // (long model/API calls, SSE) was reset under the app, which surfaces as
+    // "ECONNRESET: The socket connection was closed unexpectedly". Keep the
+    // stack's timeout above relay_tcp's idle teardown so idle connections
+    // get a graceful FIN from the relay instead of a RST from here.
+    tcp_config.timeout = idle_timeout() + Duration::from_secs(120);
     config.with_tcp_config(tcp_config);
     config.udp_timeout(Duration::from_secs(120));
     config
