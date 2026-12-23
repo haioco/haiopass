@@ -48,6 +48,32 @@ pub static DIAL_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Unix timestamp (seconds) of the last successful tunnelled connection.
 pub static LAST_ACTIVITY_EPOCH: AtomicI64 = AtomicI64::new(0);
 
+/// Dials and last activity reported by the privileged TUN helper. In TUN mode
+/// the real gate connections are made by the helper process, so its statics
+/// — like its traffic counters — must be folded in for the GUI to tell an
+/// idle tunnel from a working one.
+static HELPER_DIAL_COUNT: AtomicU64 = AtomicU64::new(0);
+static HELPER_LAST_ACTIVITY_EPOCH: AtomicI64 = AtomicI64::new(0);
+
+/// Replace the helper-process dial totals (zero them when the helper exits).
+pub fn set_helper_activity(dials: u64, last_activity_epoch: i64) {
+    HELPER_DIAL_COUNT.store(dials, std::sync::atomic::Ordering::Relaxed);
+    HELPER_LAST_ACTIVITY_EPOCH.store(last_activity_epoch, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Successful tunnelled connections in this process and the TUN helper.
+pub fn total_dial_count() -> u64 {
+    DIAL_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+        + HELPER_DIAL_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Latest successful dial timestamp from either process (epoch seconds).
+pub fn latest_activity_epoch() -> i64 {
+    LAST_ACTIVITY_EPOCH
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .max(HELPER_LAST_ACTIVITY_EPOCH.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Gate request command: CONNECT (tunnel a TCP stream).
 const CMD_CONNECT: u8 = 0x01;
 /// Gate request command: UDP_ASSOCIATE (relay datagrams in framed packets).

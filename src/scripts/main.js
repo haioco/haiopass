@@ -631,6 +631,10 @@ document.addEventListener('keydown', (event) => {
  * second while connected and shows the rate plus the session total. */
 let trafficTimer = null;
 let trafficPrev = null;
+// Last time the live meter saw bytes move; lets the zero-traffic warning
+// (which lives on the health-check result) notice TUN traffic that never
+// dials the gate from this process (direct destinations, helper dials).
+let lastTrafficAt = 0;
 
 function formatBytes(bytes) {
   // Rates are byte deltas divided by a fractional elapsed interval, so they
@@ -655,9 +659,9 @@ function stopTrafficPolling() {
     trafficTimer = null;
   }
   trafficPrev = null;
+  lastTrafficAt = 0;
   trafficRow?.classList.add('hidden');
 }
-
 function renderTraffic(stats) {
   if (!trafficRow || !stats) return;
   const t = translations[currentLang];
@@ -673,6 +677,7 @@ function renderTraffic(stats) {
     downRate = Math.max(recv - trafficPrev.recv, 0) / dt;
   }
   trafficPrev = { sent, recv, at: now };
+  if (upRate > 0 || downRate > 0) lastTrafficAt = Date.now();
   if (trafficUp) trafficUp.textContent = `${formatBytes(upRate)}/s`;
   if (trafficDown) trafficDown.textContent = `${formatBytes(downRate)}/s`;
   if (trafficTotal) trafficTotal.textContent = `${t.trafficTotal}: ${formatBytes(sent + recv)}`;
@@ -942,6 +947,11 @@ function renderConnectionResult(res) {
       && dialBaselineAt - lastActivity * 1000 <= TRAFFIC_RECENT_WINDOW_MS;
   }
   if (dials > dialBaseline) trafficFlowed = true;
+  // TUN traffic (including direct destinations that never dial the gate)
+  // moves the live byte counters; a recent chunk means the tunnel is in use.
+  if (lastTrafficAt && Date.now() - lastTrafficAt <= TRAFFIC_RECENT_WINDOW_MS) {
+    trafficFlowed = true;
+  }
   if (!trafficFlowed && Date.now() - dialBaselineAt >= NO_TRAFFIC_GRACE_MS) {
     setConn('warn', t.noTrafficYet);
     return;

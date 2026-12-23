@@ -525,8 +525,8 @@ pub async fn test_connection(
         "authenticated": health.authenticated,
         "state": health.state,
         "message": health.message(),
-        "tunneledConnections": crate::gate::client::DIAL_COUNT.load(std::sync::atomic::Ordering::Relaxed),
-        "lastActivityEpoch": crate::gate::client::LAST_ACTIVITY_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
+        "tunneledConnections": crate::gate::client::total_dial_count(),
+        "lastActivityEpoch": crate::gate::client::latest_activity_epoch(),
     }))
 }
 
@@ -716,8 +716,8 @@ pub async fn collect_diagnostics(
             "httpProxyOk": health.http_proxy_ok,
             "tunnelOk": health.tunnel_ok,
             "authenticated": health.authenticated,
-            "tunneledConnections": crate::gate::client::DIAL_COUNT.load(std::sync::atomic::Ordering::Relaxed),
-            "lastActivityEpoch": crate::gate::client::LAST_ACTIVITY_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
+            "tunneledConnections": crate::gate::client::total_dial_count(),
+            "lastActivityEpoch": crate::gate::client::latest_activity_epoch(),
         },
         // Destinations the proxy could not deliver, newest first. A `direct`
         // entry means the host is not in the tunnel list (or bypassed);
@@ -2407,8 +2407,8 @@ fn start_health_monitor(
                 "authenticated": health.authenticated,
                 "state": health.state,
                 "message": health.message(),
-                "tunneledConnections": crate::gate::client::DIAL_COUNT.load(std::sync::atomic::Ordering::Relaxed),
-                "lastActivityEpoch": crate::gate::client::LAST_ACTIVITY_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
+                "tunneledConnections": crate::gate::client::total_dial_count(),
+                "lastActivityEpoch": crate::gate::client::latest_activity_epoch(),
             });
 
             if !health.is_failure() {

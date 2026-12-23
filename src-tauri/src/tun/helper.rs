@@ -60,7 +60,16 @@ pub enum HelperEvent {
     Stopped,
     /// Periodic traffic totals from this (privileged) process, which owns
     /// the TUN engine: the GUI process cannot read these atomics itself.
-    Traffic { sent: u64, recv: u64 },
+    /// `dials` / `last_activity_epoch` let the GUI's zero-traffic warning
+    /// see real tunnel dials made by this process too.
+    Traffic {
+        sent: u64,
+        recv: u64,
+        #[serde(default)]
+        dials: u64,
+        #[serde(default)]
+        last_activity_epoch: i64,
+    },
     Error { message: String },
 }
 
@@ -161,8 +170,17 @@ async fn run_helper(socket_path: String) -> i32 {
             _ = int.recv() => { tracing::info!("tun-helper: SIGINT"); break; }
             _ = hup.recv() => { tracing::info!("tun-helper: SIGHUP"); break; }
             _ = traffic_tick.tick(), if service.is_some() => {
+                use std::sync::atomic::Ordering::Relaxed;
                 let (sent, recv) = crate::traffic::snapshot();
-                if !send_event(&mut writer, &HelperEvent::Traffic { sent, recv }).await {
+                let dials = crate::gate::client::DIAL_COUNT.load(Relaxed);
+                let last_activity_epoch =
+                    crate::gate::client::LAST_ACTIVITY_EPOCH.load(Relaxed);
+                if !send_event(
+                    &mut writer,
+                    &HelperEvent::Traffic { sent, recv, dials, last_activity_epoch },
+                )
+                .await
+                {
                     break;
                 }
             }

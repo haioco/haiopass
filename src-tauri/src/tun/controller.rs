@@ -261,8 +261,18 @@ mod imp {
                                     // counters, not to the request/response
                                     // channel (a stray event there would be
                                     // read as "unexpected helper response").
-                                    if let HelperEvent::Traffic { sent, recv } = &ev {
+                                    if let HelperEvent::Traffic {
+                                        sent,
+                                        recv,
+                                        dials,
+                                        last_activity_epoch,
+                                    } = &ev
+                                    {
                                         crate::traffic::set_remote(*sent, *recv);
+                                        crate::gate::client::set_helper_activity(
+                                            *dials,
+                                            *last_activity_epoch,
+                                        );
                                         continue;
                                     }
                                     if tx.send(Incoming::Event(ev)).is_err() {
@@ -275,8 +285,9 @@ mod imp {
                         Ok(None) | Err(_) => break,
                     }
                 }
-                // The helper owns the engine counters: they are gone with it.
+                // The helper owns the engine counters/dials: they are gone with it.
                 crate::traffic::set_remote(0, 0);
+                crate::gate::client::set_helper_activity(0, 0);
                 if let Ok(mut st) = status.lock() {
                     if st.active {
                         st.last_error = Some("tunnel helper disconnected".into());
