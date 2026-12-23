@@ -319,12 +319,7 @@ pub fn apply(_tun_name: &str, gate_ip: Option<Ipv4Addr>) -> Result<SavedRoutes, 
         Ok(()) => {
             // Persist for crash cleanup; a failed write must not kill the
             // tunnel (cleanup then falls back to "delete the haio0 rule").
-            if let Some(dir) = state_path().parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Ok(data) = serde_json::to_string(&saved) {
-                let _ = std::fs::write(state_path(), data);
-            }
+            persist(&saved);
             Ok(saved)
         }
         Err(e) => {
@@ -332,6 +327,49 @@ pub fn apply(_tun_name: &str, gate_ip: Option<Ipv4Addr>) -> Result<SavedRoutes, 
             Err(e)
         }
     }
+}
+
+fn persist(saved: &SavedRoutes) {
+    if let Some(dir) = state_path().parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(data) = serde_json::to_string(saved) {
+        let _ = std::fs::write(state_path(), data);
+    }
+}
+
+/// Replace the gate `/32` exception route while the tunnel is live. The new
+/// route is installed before the old one is removed so gate dials never fall
+/// back into the TUN default between the two commands. Updates and persists
+/// `saved.gate_ip` so `restore` removes the currently pinned address.
+pub fn refresh_gate_ip(saved: &mut SavedRoutes, gate_ip: Ipv4Addr) -> Result<(), String> {
+    if saved.gate_ip == Some(gate_ip) {
+        return Ok(());
+    }
+    let gateway = saved
+        .gateway
+        .ok_or_else(|| "cannot refresh gate route: original gateway is unknown".to_string())?;
+    let device = saved
+        .device
+        .clone()
+        .ok_or_else(|| "cannot refresh gate route: original interface is unknown".to_string())?;
+    run_ip(&[
+        "route",
+        "replace",
+        &format!("{gate_ip}/32"),
+        "via",
+        &gateway.to_string(),
+        "dev",
+        &device,
+    ])?;
+    let old = saved.gate_ip.replace(gate_ip);
+    if let Some(old) = old {
+        if old != gate_ip {
+            run_ip_quiet(&["route", "del", &format!("{old}/32")]);
+        }
+    }
+    persist(saved);
+    Ok(())
 }
 
 fn apply_inner(

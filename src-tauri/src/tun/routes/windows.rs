@@ -273,12 +273,7 @@ pub fn apply(tun_name: &str, gate_ip: Option<Ipv4Addr>) -> Result<SavedRoutes, S
     let attempt = apply_inner(&mut saved);
     match attempt {
         Ok(()) => {
-            if let Some(dir) = state_path().parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Ok(data) = serde_json::to_string(&saved) {
-                let _ = std::fs::write(state_path(), data);
-            }
+            persist(&saved);
             PIN_IF_INDEX.store(saved.orig_if_index, Ordering::Relaxed);
             Ok(saved)
         }
@@ -287,6 +282,35 @@ pub fn apply(tun_name: &str, gate_ip: Option<Ipv4Addr>) -> Result<SavedRoutes, S
             Err(e)
         }
     }
+}
+
+fn persist(saved: &SavedRoutes) {
+    if let Some(dir) = state_path().parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(data) = serde_json::to_string(saved) {
+        let _ = std::fs::write(state_path(), data);
+    }
+}
+
+/// Replace the gate /32 exception route while the tunnel is live. `add_route`
+/// removes any existing prefix before creating it; install the new route first
+/// and only then drop the old one so gate dials never enter the TUN. Persists
+/// the updated `gate_ip` for restore/crash cleanup.
+pub fn refresh_gate_ip(saved: &mut SavedRoutes, gate_ip: Ipv4Addr) -> Result<(), String> {
+    if saved.gate_ip == Some(gate_ip) {
+        return Ok(());
+    }
+    let next = saved.orig_gateway.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    add_route(&format!("{gate_ip}/32"), saved.orig_if_index, next, 1)?;
+    let old = saved.gate_ip.replace(gate_ip);
+    if let Some(old) = old {
+        if old != gate_ip {
+            remove_route(&format!("{old}/32"), saved.orig_if_index);
+        }
+    }
+    persist(saved);
+    Ok(())
 }
 
 fn apply_inner(saved: &mut SavedRoutes) -> Result<(), String> {

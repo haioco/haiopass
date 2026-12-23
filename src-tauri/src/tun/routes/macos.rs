@@ -205,12 +205,7 @@ pub fn apply(tun_name: &str, gate_ip: Option<Ipv4Addr>) -> Result<SavedRoutes, S
     };
     match apply_inner(&mut saved) {
         Ok(()) => {
-            if let Some(dir) = state_path().parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Ok(data) = serde_json::to_string(&saved) {
-                let _ = std::fs::write(state_path(), data);
-            }
+            persist(&saved);
             PIN_IF_INDEX.store(saved.orig_if_index, Ordering::Relaxed);
             Ok(saved)
         }
@@ -219,6 +214,47 @@ pub fn apply(tun_name: &str, gate_ip: Option<Ipv4Addr>) -> Result<SavedRoutes, S
             Err(e)
         }
     }
+}
+
+fn persist(saved: &SavedRoutes) {
+    if let Some(dir) = state_path().parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(data) = serde_json::to_string(saved) {
+        let _ = std::fs::write(state_path(), data);
+    }
+}
+
+/// Replace the gate host exception route while the tunnel is live, deleting
+/// the old host route only after the new one is installed. Persists the new
+/// `gate_ip` so crash cleanup/`restore` removes the current address.
+pub fn refresh_gate_ip(saved: &mut SavedRoutes, gate_ip: Ipv4Addr) -> Result<(), String> {
+    if saved.gate_ip == Some(gate_ip) {
+        return Ok(());
+    }
+    let host = gate_ip.to_string();
+    let add = match saved.orig_gateway {
+        Some(gw) => add_route(&["add", "-host", &host, &gw.to_string()]),
+        None => add_route(&["add", "-host", &host, "-interface", &saved.orig_device]),
+    };
+    if let Err(add_err) = add {
+        let changed = match saved.orig_gateway {
+            Some(gw) => run("route", &["change", "-host", &host, &gw.to_string()]),
+            None => run(
+                "route",
+                &["change", "-host", &host, "-interface", &saved.orig_device],
+            ),
+        };
+        changed.map_err(|e| format!("{add_err}; route change failed: {e}"))?;
+    }
+    let old = saved.gate_ip.replace(gate_ip);
+    if let Some(old) = old {
+        if old != gate_ip {
+            run_best("route", &["delete", "-host", &old.to_string()]);
+        }
+    }
+    persist(saved);
+    Ok(())
 }
 
 fn apply_inner(saved: &mut SavedRoutes) -> Result<(), String> {

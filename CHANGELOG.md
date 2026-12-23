@@ -21,6 +21,12 @@ The public release line continues from 2.0.6 as **3.0.0**.
   and IP stack; it is driven over a private Unix socket and exits (restoring everything) when
   the tunnel stops or the app closes. Switching between Proxy and Tunnel while connected
   restarts the connection in the new mode.
+- **Tunnel DNS-rotation and blip recovery:** the helper now refreshes the gate `/32`
+  exception route whenever the pinned address disappears from DNS (checked periodically and
+  after failed gate dials), routing the lookup through the marked upstream resolver so it
+  cannot return a fake IP, and persists the new address for stop/crash cleanup. Gate dials
+  use bounded retries with short backoff (4 attempts, 10 s total budget) so brief outages
+  no longer reset apps with `ECONNRESET` immediately while a long outage still fails fast.
 - **Reboot-safe DNS cleanup:** when the system uses the systemd-resolved stub, tunnel DNS is
   registered at runtime on the `haio0` link via `resolvectl` instead of editing
   `/etc/resolv.conf` — after a reboot or crash nothing points at the tunnel address. Other

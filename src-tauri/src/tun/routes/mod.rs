@@ -42,6 +42,9 @@ mod unsupported {
     pub fn apply(_tun_name: &str, _gate_ip: Option<Ipv4Addr>) -> Result<SavedRoutes, String> {
         Err("tunnel mode is not supported on this platform".into())
     }
+    pub fn refresh_gate_ip(_saved: &mut SavedRoutes, _gate_ip: Ipv4Addr) -> Result<(), String> {
+        Err("tunnel mode is not supported on this platform".into())
+    }
     pub fn restore(_saved: &SavedRoutes) -> Result<(), String> {
         Ok(())
     }

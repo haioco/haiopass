@@ -19,9 +19,9 @@
 //!
 //! IPv6 is untouched in v1 (allowlisted AAAA gets an empty NOERROR so apps
 //! fall back to IPv4). The gate server's own sockets are unmarked, so
-//! `routes::apply` installs a /32 exception for the gate IP resolved once
-//! at start-up; if that IP changes mid-session the gate dials re-enter the
-//! TUN and are handled as ordinary flows (slower, still functional).
+//! `routes::apply` installs a /32 exception for the gate IP. That route is
+//! refreshed when the host resolves to a different address (and periodically
+//! while live), so a DNS rotation cannot strand gate dials inside the TUN.
 
 pub mod controller;
 pub mod dns;
@@ -67,6 +67,16 @@ const STREAM_BUF: usize = 32 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const GAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const GATE_DNS_TIMEOUT: Duration = Duration::from_secs(2);
+const GATE_ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const GATE_ROUTE_REFRESH_COOLDOWN: Duration = Duration::from_secs(2);
+/// A gate dial attempt may otherwise sit in TCP/TLS timeouts for up to 20 s.
+/// Keep each TUN attempt and the whole retry sequence bounded so long outages
+/// do not pin inbound connections open indefinitely.
+const GATE_DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+const GATE_DIAL_TOTAL_BUDGET: Duration = Duration::from_secs(10);
+const GATE_DIAL_BACKOFF_MS: [u64; 3] = [250, 500, 1000];
+const GATE_DIAL_MAX_ATTEMPTS: usize = GATE_DIAL_BACKOFF_MS.len() + 1;
 
 fn idle_timeout() -> Duration {
     if crate::proxy::socks5::is_gaming_mode() {
@@ -83,6 +93,42 @@ const TUN_DNS_ADDR: Ipv4Addr = routes::TUN_ADDR;
 #[cfg(not(target_os = "linux"))]
 const TUN_DNS_ADDR: Ipv4Addr = Ipv4Addr::new(10, 231, 231, 1);
 
+/// Synchronised platform routing state plus the refresh bookkeeping needed by
+/// the live engine. The same instance is held by `TunService` so teardown
+/// restores the most recently updated `gate_ip`.
+#[derive(Clone)]
+struct GateRoute {
+    inner: Arc<GateRouteInner>,
+}
+
+struct GateRouteInner {
+    saved: tokio::sync::Mutex<routes::SavedRoutes>,
+    host_hint: Option<String>,
+    last_refresh_ms: AtomicU64,
+    active: AtomicBool,
+}
+
+impl GateRoute {
+    fn new(saved: routes::SavedRoutes, host_hint: Option<String>) -> Self {
+        Self {
+            inner: Arc::new(GateRouteInner {
+                saved: tokio::sync::Mutex::new(saved),
+                host_hint,
+                last_refresh_ms: AtomicU64::new(0),
+                active: AtomicBool::new(true),
+            }),
+        }
+    }
+
+    async fn restore(&self) -> Result<(), String> {
+        // Stop any in-flight refresh before taking the lock, and keep refresh
+        // from re-adding the route after teardown if it was waiting here.
+        self.inner.active.store(false, Ordering::Release);
+        let saved = self.inner.saved.lock().await;
+        routes::restore(&saved)
+    }
+}
+
 #[derive(Clone)]
 struct Ctx {
     router: Arc<DomainRouter>,
@@ -92,6 +138,9 @@ struct Ctx {
     /// captured before routes changed. Used when a DNS query is addressed to
     /// the TUN gateway itself or to a fake IP.
     upstream_dns: Option<Ipv4Addr>,
+    /// Present in the real TUN service; `None` in unit tests that only run the
+    /// engine over a duplex device.
+    gate_route: Option<GateRoute>,
 }
 
 /// Where an inbound TUN flow goes. Pure decision, unit-tested below.
@@ -418,30 +467,72 @@ async fn current_gate_config(gate: &SharedGateConfig) -> Result<crate::config::G
         .ok_or_else(|| "Tunnel is not connected — no server credentials are set".to_string())
 }
 
-async fn dial_gate_retry(gate: &SharedGateConfig, host: &str, port: u16) -> Result<GateStream, String> {
-    let config = current_gate_config(gate).await?;
-    match client::dial(&config, host, port).await {
-        Ok(stream) => Ok(stream),
-        Err(e) => {
-            tracing::warn!("TUN gate dial to {}:{} failed once, retrying: {}", host, port, e);
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let config = current_gate_config(gate).await?;
-            client::dial(&config, host, port).await.map_err(|e| e.to_string())
+/// Run a gate dial with bounded retries and exponential-ish backoff. On each
+/// failure we re-check the gate host's DNS answers so a rotated/stale `/32`
+/// exception route can be updated before the next attempt. A real outage stays
+/// bounded by `GATE_DIAL_TOTAL_BUDGET` instead of hanging forever.
+async fn retry_gate_dial<F, Fut>(
+    gate: &SharedGateConfig,
+    ctx: Option<&Ctx>,
+    what: &str,
+    mut dial: F,
+) -> Result<GateStream, String>
+where
+    F: FnMut(crate::config::GateConfig) -> Fut,
+    Fut: std::future::Future<Output = Result<GateStream, crate::error::HaioError>>,
+{
+    let deadline = tokio::time::Instant::now() + GATE_DIAL_TOTAL_BUDGET;
+    let mut last_error = String::from("gate dial failed");
+    for attempt in 0..GATE_DIAL_MAX_ATTEMPTS {
+        let config = current_gate_config(gate).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
         }
+        let attempt_timeout = remaining.min(GATE_DIAL_ATTEMPT_TIMEOUT);
+        match tokio::time::timeout(attempt_timeout, dial(config)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => last_error = e.to_string(),
+            Err(_) => {
+                last_error = format!("gate dial timed out after {:?}", attempt_timeout);
+            }
+        }
+        if attempt + 1 == GATE_DIAL_MAX_ATTEMPTS {
+            break;
+        }
+        tracing::debug!(
+            "TUN gate {} failed (attempt {}/{}), retrying: {}",
+            what,
+            attempt + 1,
+            GATE_DIAL_MAX_ATTEMPTS,
+            last_error
+        );
+        if let Some(ctx) = ctx {
+            let _ = refresh_gate_route(ctx).await;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let delay = Duration::from_millis(GATE_DIAL_BACKOFF_MS[attempt]);
+        tokio::time::sleep(delay.min(remaining)).await;
     }
+    Err(last_error)
 }
 
-async fn dial_udp_retry(gate: &SharedGateConfig) -> Result<GateStream, String> {
-    let config = current_gate_config(gate).await?;
-    match client::dial_udp(&config).await {
-        Ok(stream) => Ok(stream),
-        Err(e) => {
-            tracing::warn!("TUN gate UDP dial failed once, retrying: {}", e);
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let config = current_gate_config(gate).await?;
-            client::dial_udp(&config).await.map_err(|e| e.to_string())
-        }
-    }
+async fn dial_gate_retry(ctx: &Ctx, host: &str, port: u16) -> Result<GateStream, String> {
+    let what = format!("TCP {}:{}", host, port);
+    retry_gate_dial(&ctx.gate, Some(ctx), &what, |config| async move {
+        client::dial(&config, host, port).await
+    })
+    .await
+}
+
+async fn dial_udp_retry(ctx: &Ctx) -> Result<GateStream, String> {
+    retry_gate_dial(&ctx.gate, Some(ctx), "UDP associate", |config| async move {
+        client::dial_udp(&config).await
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -469,6 +560,18 @@ fn build_dns_query(host: &str, id: u16) -> Vec<u8> {
     q
 }
 
+fn dns_query_id() -> u16 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed) as u32;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0xBEEF);
+    nanos
+        .wrapping_add(seq.wrapping_mul(0x9E37_79B9))
+        .rotate_left(16) as u16
+}
+
 /// Resolve `host` to its REAL IPv4 address. The system resolver cannot be
 /// trusted here: with routes up it answers through our own DNS handler and
 /// hands back a fake IP for allowlisted names. So: accept a non-fake answer
@@ -489,12 +592,7 @@ async fn resolve_real_ipv4(host: &str, port: u16, ctx: &Ctx) -> Option<SocketAdd
     let upstream = upstream_for(IpAddr::V4(TUN_DNS_ADDR), ctx.upstream_dns);
     let sock = marked_udp_socket(SocketAddr::new(IpAddr::V4(upstream), 53)).ok()?;
     let sock = tokio::net::UdpSocket::from_std(sock).ok()?;
-    let id = (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0xBEEF))
-        .rotate_left(16) as u16;
-    let query = build_dns_query(host, id);
+    let query = build_dns_query(host, dns_query_id());
     sock.send(&query).await.ok()?;
     let mut buf = vec![0u8; UDP_BUF];
     let n = tokio::time::timeout(DNS_TIMEOUT, sock.recv(&mut buf)).await.ok()?.ok()?;
@@ -503,6 +601,154 @@ async fn resolve_real_ipv4(host: &str, port: u16, ctx: &Ctx) -> Option<SocketAdd
         return Some(SocketAddr::new(IpAddr::V4(ip), port));
     }
     None
+}
+
+/// Resolve all real IPv4 A records for the gate host. Uses a marked DNS socket
+/// to the upstream resolver so the query bypasses the TUN and cannot receive a
+/// fake IP; falls back to the system resolver if the upstream query fails.
+async fn resolve_gate_candidates(host: &str, ctx: &Ctx) -> Vec<Ipv4Addr> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => vec![v4],
+            IpAddr::V6(_) => Vec::new(),
+        };
+    }
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    let upstream = upstream_for(IpAddr::V4(TUN_DNS_ADDR), ctx.upstream_dns);
+    if let Ok(sock) = marked_udp_socket(SocketAddr::new(IpAddr::V4(upstream), 53))
+        .and_then(|s| tokio::net::UdpSocket::from_std(s).map_err(|e| e))
+    {
+        let query = build_dns_query(host, dns_query_id());
+        if sock.send(&query).await.is_ok() {
+            let mut buf = vec![0u8; UDP_BUF];
+            if let Ok(Ok(n)) = tokio::time::timeout(GATE_DNS_TIMEOUT, sock.recv(&mut buf)).await {
+                for ip in dns::parse_a_records(&buf[..n]) {
+                    if !is_fake_ip(ip) && !out.contains(&ip) {
+                        out.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Ok(Ok(addrs)) =
+            tokio::time::timeout(GATE_DNS_TIMEOUT, tokio::net::lookup_host((host, 443))).await
+        {
+            for addr in addrs {
+                if let IpAddr::V4(v4) = addr.ip() {
+                    if !is_fake_ip(v4) && !out.contains(&v4) {
+                        out.push(v4);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Keep the current pinned gate IP while DNS still returns it; move to the
+/// first current A record only when the old IP disappeared (DNS rotation).
+fn choose_gate_ip(current: Option<Ipv4Addr>, resolved: &[Ipv4Addr]) -> Option<Ipv4Addr> {
+    if let Some(current) = current {
+        if resolved.contains(&current) {
+            return Some(current);
+        }
+    }
+    resolved.first().copied()
+}
+
+fn epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Re-resolve the active gate server and update the `/32` exception route if
+/// the pinned IP no longer matches DNS. Throttled so concurrent flow failures
+/// do not stampede `ip`/`route` commands. Returns whether the route changed.
+async fn refresh_gate_route(ctx: &Ctx) -> bool {
+    let Some(route) = &ctx.gate_route else {
+        return false;
+    };
+    if !route.inner.active.load(Ordering::Acquire) {
+        return false;
+    }
+    let now = epoch_millis();
+    let last = route.inner.last_refresh_ms.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < GATE_ROUTE_REFRESH_COOLDOWN.as_millis() as u64 {
+        return false;
+    }
+    if route
+        .inner
+        .last_refresh_ms
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    let host = match current_gate_config(&ctx.gate).await {
+        Ok(config) if !config.server.trim().is_empty() => config.server,
+        _ => match route.inner.host_hint.as_deref() {
+            Some(host) if !host.trim().is_empty() => host.to_string(),
+            _ => return false,
+        },
+    };
+    let resolved = resolve_gate_candidates(&host, ctx).await;
+    if resolved.is_empty() {
+        tracing::debug!(
+            "TUN: gate host {} did not resolve while refreshing exception route",
+            host
+        );
+        return false;
+    }
+    let mut saved = route.inner.saved.lock().await;
+    if !route.inner.active.load(Ordering::Acquire) {
+        return false;
+    }
+    let current = saved.gate_ip;
+    let Some(chosen) = choose_gate_ip(current, &resolved) else {
+        return false;
+    };
+    if current == Some(chosen) {
+        return false;
+    }
+    match routes::refresh_gate_ip(&mut saved, chosen) {
+        Ok(()) => {
+            tracing::info!(
+                "TUN: gate exception route updated {} -> {}",
+                current
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|| "none".to_string()),
+                chosen
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                "TUN: failed to update gate exception route to {}: {}",
+                chosen,
+                e
+            );
+            false
+        }
+    }
+}
+
+fn spawn_gate_route_refresh(ctx: Ctx) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(GATE_ROUTE_POLL_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await; // first tick fires immediately; wait one full period
+        loop {
+            tick.tick().await;
+            let _ = refresh_gate_route(&ctx).await;
+        }
+    })
 }
 
 /// Answer (or forward) one DNS query. `None` drops the datagram.
@@ -628,7 +874,7 @@ async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
         return;
     };
     let result = match dest {
-        Dest::Tunnel(host) => match dial_gate_retry(&ctx.gate, &host, port).await {
+        Dest::Tunnel(host) => match dial_gate_retry(&ctx, &host, port).await {
             Ok(remote) => relay_tcp(&mut stream, remote).await,
             Err(e) => {
                 throttled_debug(format_args!("TUN TCP {} -> gate {}:{}: {}", peer, host, port, e));
@@ -810,7 +1056,7 @@ async fn handle_udp(stream: ipstack::IpStackUdpStream, ctx: Ctx) {
                 tracing::debug!("TUN UDP {} -> {}: resolution failed", peer, host);
                 return;
             };
-            match dial_udp_retry(&ctx.gate).await {
+            match dial_udp_retry(&ctx).await {
                 Ok(tunnel) => relay_udp_tunnel(stream, tunnel, frame_addr, peer).await,
                 Err(e) => throttled_debug(format_args!("TUN UDP {} -> gate {}: {}", peer, host, e)),
             }
@@ -947,7 +1193,7 @@ where
     })
 }
 
-async fn resolve_gate_ip(gate_server_hint: Option<String>) -> Option<Ipv4Addr> {
+async fn resolve_gate_ip(gate_server_hint: Option<&str>) -> Option<Ipv4Addr> {
     let hint = gate_server_hint?.trim().to_string();
     if hint.is_empty() {
         return None;
@@ -978,7 +1224,8 @@ pub struct TunService {
     handle: Option<JoinHandle<()>>,
     stop_flag: Arc<AtomicBool>,
     stop: Arc<Notify>,
-    saved: Option<routes::SavedRoutes>,
+    gate_route: Option<GateRoute>,
+    refresh_handle: Option<JoinHandle<()>>,
 }
 
 impl TunService {
@@ -992,7 +1239,7 @@ impl TunService {
         gate: SharedGateConfig,
         gate_server_hint: Option<String>,
     ) -> Result<Self, String> {
-        let gate_ip = resolve_gate_ip(gate_server_hint).await;
+        let gate_ip = resolve_gate_ip(gate_server_hint.as_deref()).await;
         let upstream_dns = routes::resolv_conf_server();
 
         #[cfg(target_os = "linux")]
@@ -1016,6 +1263,7 @@ impl TunService {
                 )
             })?;
             let saved = routes::apply(routes::TUN_NAME, gate_ip)?;
+            let gate_route = GateRoute::new(saved, gate_server_hint.clone());
             tracing::info!(
                 "TUN mode up: {} ({}/30), gate exception {:?}",
                 routes::TUN_NAME,
@@ -1027,15 +1275,18 @@ impl TunService {
                 gate,
                 pool: Arc::new(FakeIpPool::default()),
                 upstream_dns,
+                gate_route: Some(gate_route.clone()),
             };
             let stop_flag = Arc::new(AtomicBool::new(false));
             let stop = Arc::new(Notify::new());
+            let refresh_handle = spawn_gate_route_refresh(ctx.clone());
             let handle = spawn_engine(device, ctx, stop_flag.clone(), stop.clone());
             return Ok(Self {
                 handle: Some(handle),
                 stop_flag,
                 stop,
-                saved: Some(saved),
+                gate_route: Some(gate_route),
+                refresh_handle: Some(refresh_handle),
             });
         }
 
@@ -1063,6 +1314,7 @@ impl TunService {
                     .map_err(|e| format!("cannot read utun interface name: {e}"))?
             };
             let saved = routes::apply(&tun_name, gate_ip)?;
+            let gate_route = GateRoute::new(saved, gate_server_hint.clone());
             tracing::info!(
                 "TUN mode up: {} ({}/30), gate exception {:?}",
                 tun_name,
@@ -1074,15 +1326,18 @@ impl TunService {
                 gate,
                 pool: Arc::new(FakeIpPool::default()),
                 upstream_dns,
+                gate_route: Some(gate_route.clone()),
             };
             let stop_flag = Arc::new(AtomicBool::new(false));
             let stop = Arc::new(Notify::new());
+            let refresh_handle = spawn_gate_route_refresh(ctx.clone());
             let handle = spawn_engine(device, ctx, stop_flag.clone(), stop.clone());
             return Ok(Self {
                 handle: Some(handle),
                 stop_flag,
                 stop,
-                saved: Some(saved),
+                gate_route: Some(gate_route),
+                refresh_handle: Some(refresh_handle),
             });
         }
 
@@ -1104,6 +1359,7 @@ impl TunService {
                 )
             })?;
             let saved = routes::apply(routes::TUN_NAME, gate_ip)?;
+            let gate_route = GateRoute::new(saved, gate_server_hint.clone());
             tracing::info!(
                 "TUN mode up: {} ({}/30), gate exception {:?}",
                 routes::TUN_NAME,
@@ -1115,15 +1371,18 @@ impl TunService {
                 gate,
                 pool: Arc::new(FakeIpPool::default()),
                 upstream_dns,
+                gate_route: Some(gate_route.clone()),
             };
             let stop_flag = Arc::new(AtomicBool::new(false));
             let stop = Arc::new(Notify::new());
+            let refresh_handle = spawn_gate_route_refresh(ctx.clone());
             let handle = spawn_engine(device, ctx, stop_flag.clone(), stop.clone());
             return Ok(Self {
                 handle: Some(handle),
                 stop_flag,
                 stop,
-                saved: Some(saved),
+                gate_route: Some(gate_route),
+                refresh_handle: Some(refresh_handle),
             });
         }
 
@@ -1138,6 +1397,10 @@ impl TunService {
     /// Best-effort by design: a restore failure is logged by the caller but
     /// must never block connection teardown.
     pub async fn stop(&mut self) -> Result<(), String> {
+        if let Some(refresh) = self.refresh_handle.take() {
+            refresh.abort();
+            let _ = refresh.await;
+        }
         self.stop_flag.store(true, Ordering::Relaxed);
         self.stop.notify_waiters();
         self.stop.notify_one();
@@ -1145,8 +1408,8 @@ impl TunService {
             handle.abort();
             let _ = handle.await;
         }
-        if let Some(saved) = self.saved.take() {
-            routes::restore(&saved)?;
+        if let Some(route) = self.gate_route.take() {
+            route.restore().await?;
         }
         Ok(())
     }
@@ -1238,6 +1501,58 @@ mod tests {
     }
 
     #[test]
+    fn gate_ip_stays_pinned_while_dns_still_returns_it() {
+        let pinned = Ipv4Addr::new(172, 86, 107, 142);
+        let other = Ipv4Addr::new(172, 86, 107, 143);
+        assert_eq!(choose_gate_ip(Some(pinned), &[other, pinned]), Some(pinned));
+    }
+
+    #[test]
+    fn gate_ip_moves_when_dns_rotation_drops_old_address() {
+        let old = Ipv4Addr::new(172, 86, 107, 142);
+        let new = Ipv4Addr::new(172, 86, 107, 200);
+        let other = Ipv4Addr::new(172, 86, 107, 201);
+        assert_eq!(choose_gate_ip(Some(old), &[new, other]), Some(new));
+        assert_eq!(choose_gate_ip(None, &[new, other]), Some(new));
+        assert_eq!(choose_gate_ip(Some(old), &[]), None);
+    }
+
+    #[tokio::test]
+    async fn gate_dial_retries_transient_failures() {
+        use std::sync::atomic::AtomicUsize;
+        use crate::config::GateConfig;
+        use crate::gate::manager::SharedGateConfig;
+
+        let gate: SharedGateConfig = Arc::new(tokio::sync::RwLock::new(Some(GateConfig {
+            password: "pw".to_string(),
+            server: "127.0.0.1".to_string(),
+            port: 443,
+            sni: "localhost".to_string(),
+            device_identity_id: None,
+        })));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_for_dial = attempts.clone();
+        let result = retry_gate_dial(&gate, None, "test", move |_config| {
+            let attempts = attempts_for_dial.clone();
+            async move {
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                if attempt < 2 {
+                    Err(crate::error::HaioError::Tunnel(format!(
+                        "transient {attempt}"
+                    )))
+                } else {
+                    let (stream, _peer) = tokio::io::duplex(64);
+                    Ok(Box::new(stream) as GateStream)
+                }
+            }
+        })
+        .await;
+
+        assert!(result.is_ok(), "third attempt should succeed");
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
     fn icmp_checksum_matches_known_echo() {
         // id=1 seq=1, zero checksum field; RFC 1071 sample-style check.
         let mut msg = vec![8, 0, 0, 0, 0, 1, 0, 1];
@@ -1308,6 +1623,7 @@ mod tests {
             gate: Arc::new(tokio::sync::RwLock::new(None)),
             pool: Arc::new(FakeIpPool::default()),
             upstream_dns: None,
+            gate_route: None,
         };
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(Notify::new());
