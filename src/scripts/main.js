@@ -633,8 +633,12 @@ let trafficTimer = null;
 let trafficPrev = null;
 
 function formatBytes(bytes) {
-  const n = Number(bytes) || 0;
-  if (n < 1024) return `${n} B`;
+  // Rates are byte deltas divided by a fractional elapsed interval, so they
+  // arrive as floats. Never print a raw float like "199.00497512437812 B/s":
+  // round the sub-1024 branch to whole bytes (the larger branches already
+  // go through toFixed below).
+  const n = Math.max(Number(bytes) || 0, 0);
+  if (n < 1024) return `${Math.round(n)} B`;
   const units = ['KB', 'MB', 'GB', 'TB'];
   let value = n / 1024;
   let unit = 0;
