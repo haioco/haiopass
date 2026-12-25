@@ -64,8 +64,12 @@ use fakeip::{is_fake_ip, FakeIpPool};
 /// MTU; 64 KiB covers jumbo DNS responses too.
 const UDP_BUF: usize = 65535;
 const STREAM_BUF: usize = 32 * 1024;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-const GAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
+/// Idle (no bytes in either direction) means a closed dead peer or a long
+/// silent model/SSE call. Keep this well above minutes-long time-to-first-token
+/// so a live request is not FIN'd mid-stream; dead peers are still reaped once
+/// the remote closes, and the stack timeout below stays above this teardown.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
+const GAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const GATE_DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const GATE_ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(60);
@@ -1431,6 +1435,12 @@ mod tests {
             vec!["google.com".to_string()],
             vec![],
         ))
+    }
+
+    #[test]
+    fn idle_timeouts_allow_long_streaming_calls() {
+        assert_eq!(IDLE_TIMEOUT, Duration::from_secs(1800));
+        assert_eq!(GAMING_IDLE_TIMEOUT, Duration::from_secs(3600));
     }
 
     #[test]

@@ -21,6 +21,11 @@ The public release line continues from 2.0.6 as **3.0.0**.
   and IP stack; it is driven over a private Unix socket and exits (restoring everything) when
   the tunnel stops or the app closes. Switching between Proxy and Tunnel while connected
   restarts the connection in the new mode.
+- **Long model/SSE connections survive silence:** proxy and TUN relays closed
+  idle TCP sessions after 5 minutes, which reset live model/API calls that were
+  waiting for a long time-to-first-token (`ECONNRESET`). Default idle timeout is
+  now 30 minutes (60 in gaming mode), and the HTTP proxy times out on
+  inactivity instead of total connection duration.
 - **Tunnel DNS-rotation and blip recovery:** the helper now refreshes the gate `/32`
   exception route whenever the pinned address disappears from DNS (checked periodically and
   after failed gate dials), routing the lookup through the marked upstream resolver so it
