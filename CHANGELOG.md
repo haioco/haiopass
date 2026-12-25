@@ -3,6 +3,19 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
+## 3.5.0-1 (beta) — long-call idle timeouts (#45)
+
+- **Relay idle timeouts raised (300 s → 1800 s, gaming 900 s → 3600 s)** across all three
+  relays — TUN `relay_tcp`/UDP, SOCKS5 (TCP and UDP associations) and the HTTP CONNECT
+  pipe — so long model/SSE calls that sit quiet for many minutes before the first response
+  byte (OpenCode, chat UIs) are no longer reset mid-call (`ECONNRESET`).
+- **ipstack flow lifetimes kept above relay idle teardown:** the TCP stack timeout still
+  derives as `idle + 120 s`, and the UDP flow lifetime now derives the same way instead of
+  the flat 120 s, so idle-but-healthy flows are closed gracefully by the relay rather than
+  dropped by the flow table (this also makes gaming mode's longer idle effective on TUN).
+- Unit tests added for the timeout values, gaming-mode selection and the stack invariant;
+  `cargo test --workspace --lib` passes (208 tests).
+
 ## 3.5.0-0 (beta) — Arena UI redesign
 
 - **Frameless macOS window:** decorations removed; the transparent window is clipped with the
