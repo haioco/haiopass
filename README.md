@@ -10,6 +10,10 @@ through HaioGate; everything else stays direct. No full-device VPN, no browser e
   <img src="docs/screenshot.png" alt="HaioBypass home screen on macOS (dark theme)" width="440" />
 </p>
 
+<p align="center">
+  <img src="docs/haio-logo.png" alt="Haio logo" width="120" />
+</p>
+
 ---
 
 ## What it does
