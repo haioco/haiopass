@@ -1,6 +1,6 @@
 # TUN mode on every desktop platform
 
-Status: implemented in the v3.4.0-7 beta (Linux, Windows, macOS).
+Status: implemented in the v3.4.0-8 beta (Linux, Windows, macOS).
 
 ## Why TUN exists
 
