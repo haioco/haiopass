@@ -34,12 +34,33 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 
 use crate::config::GateConfig;
 use crate::error::HaioError;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Max gate handshakes in flight at once. When an app opens many connections
+/// at the same moment (parallel OpenCode sessions, browser tabs), a burst of
+/// simultaneous dials makes the gate refuse part of the burst at the SYN
+/// stage — wire captures showed clusters of refusals while the gate was
+/// otherwise healthy. Smoothing new dials through a small limiter keeps the
+/// burst rate the gate accepts; established streams are unaffected (the
+/// permit is dropped as soon as the handshake returns).
+const MAX_CONCURRENT_GATE_DIALS: usize = 8;
+/// How long a dial may wait for a limiter slot before failing (the TUN
+/// retry wrapper then backs off and tries again).
+const DIAL_QUEUE_TIMEOUT: Duration = Duration::from_secs(15);
+
+static DIAL_LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn dial_limiter() -> Arc<Semaphore> {
+    DIAL_LIMITER
+        .get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_GATE_DIALS)))
+        .clone()
+}
 
 /// Successful tunnelled connections since process start. A non-zero value is
 /// the difference between "connected" and "actually carrying traffic" — the
@@ -271,6 +292,15 @@ async fn open(
     port: u16,
     track_activity: bool,
 ) -> crate::error::Result<GateStream> {
+    // Smooth bursts of new dials (see MAX_CONCURRENT_GATE_DIALS): queue for a
+    // slot instead of stampeding the gate's accept queue. The permit is held
+    // only for the connect+handshake below and dropped on return.
+    let limiter = dial_limiter();
+    let _permit = tokio::time::timeout(DIAL_QUEUE_TIMEOUT, limiter.acquire_owned())
+        .await
+        .map_err(|_| HaioError::Tunnel("Timed out waiting for a gate dial slot".into()))?
+        .map_err(|_| HaioError::Tunnel("Gate dial limiter closed".into()))?;
+
     let addr = format!("{}:{}", config.server, config.port);
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
         .await

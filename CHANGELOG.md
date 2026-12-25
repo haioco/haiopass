@@ -46,8 +46,13 @@ The public release line continues from 2.0.6 as **3.0.0**.
   exception route whenever the pinned address disappears from DNS (checked periodically and
   after failed gate dials), routing the lookup through the marked upstream resolver so it
   cannot return a fake IP, and persists the new address for stop/crash cleanup. Gate dials
-  use bounded retries with short backoff (4 attempts, 10 s total budget) so brief outages
+  use bounded retries with short backoff (7 attempts, 30 s total budget) so brief outages
   no longer reset apps with `ECONNRESET` immediately while a long outage still fails fast.
+- **Concurrent-connection smoothing:** when an app opens many connections at once (parallel
+  OpenCode sessions, browser tabs), the burst of new gate dials is now queued through a
+  small limiter (8 handshakes at a time) instead of stampeding the gate, which used to refuse
+  part of the burst at the SYN stage and reset those flows. Established streams are
+  unaffected.
 - **Reboot-safe DNS cleanup:** when the system uses the systemd-resolved stub, tunnel DNS is
   registered at runtime on the `haio0` link via `resolvectl` instead of editing
   `/etc/resolv.conf` — after a reboot or crash nothing points at the tunnel address. Other

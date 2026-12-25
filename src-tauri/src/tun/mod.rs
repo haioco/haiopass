@@ -76,10 +76,15 @@ const GATE_ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const GATE_ROUTE_REFRESH_COOLDOWN: Duration = Duration::from_secs(2);
 /// A gate dial attempt may otherwise sit in TCP/TLS timeouts for up to 20 s.
 /// Keep each TUN attempt and the whole retry sequence bounded so long outages
-/// do not pin inbound connections open indefinitely.
-const GATE_DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
-const GATE_DIAL_TOTAL_BUDGET: Duration = Duration::from_secs(10);
-const GATE_DIAL_BACKOFF_MS: [u64; 3] = [250, 500, 1000];
+/// do not pin inbound connections open indefinitely — but long enough to ride
+/// out bursts: when an app opens many connections at once the gate refuses
+/// part of the burst at the SYN stage for a few seconds, and giving up after
+/// ~2 s (the old 4-attempt / 10 s budget) reset those flows with ECONNRESET
+/// even though the gate recovered moments later. Backoff now stretches to
+/// 30 s total, still well inside the inbound stack's patience.
+const GATE_DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(6);
+const GATE_DIAL_TOTAL_BUDGET: Duration = Duration::from_secs(30);
+const GATE_DIAL_BACKOFF_MS: [u64; 6] = [250, 500, 1000, 2000, 4000, 6000];
 const GATE_DIAL_MAX_ATTEMPTS: usize = GATE_DIAL_BACKOFF_MS.len() + 1;
 
 fn idle_timeout() -> Duration {
