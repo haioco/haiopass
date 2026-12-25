@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, RwLock};
 
@@ -11,25 +11,18 @@ use super::socks;
 use crate::config::GateConfig;
 use crate::gate::manager::SharedGateConfig;
 
-/// A CONNECT pipe is closed after this long. Generous on purpose: long
-/// model/SSE calls sit silent for minutes before the first response byte,
-/// and the old 300 s reset them mid-call (#45). Gaming mode gets
-/// GAMING_IDLE_TIMEOUT, shared with the SOCKS5/TUN relays.
+/// Idle (no bytes in either direction), not total session duration: long
+/// model/SSE calls can stay silent for minutes before the first token, and
+/// wrapping the whole relay in a 300 s timeout reset them (ECONNRESET).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
 const GAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 
-/// Pure selector so tests can pin both branches without touching the
-/// process-wide gaming flag.
-fn idle_timeout_for(gaming: bool) -> Duration {
-    if gaming {
+fn idle_timeout() -> Duration {
+    if crate::proxy::socks5::is_gaming_mode() {
         GAMING_IDLE_TIMEOUT
     } else {
         IDLE_TIMEOUT
     }
-}
-
-fn idle_timeout() -> Duration {
-    idle_timeout_for(super::socks5::is_gaming_mode())
 }
 /// Larger than tokio's 8 KiB default: the tunnel carries TLS records and
 /// media, where a bigger buffer cuts syscalls and wake-ups noticeably.
@@ -433,33 +426,75 @@ async fn relay_connect<U>(
     copy_streams(stream, remote, &format!("{} {}:{}", label, host, port)).await;
 }
 
-async fn copy_streams<U>(mut stream: tokio::net::TcpStream, mut remote: U, label: &str)
+async fn copy_streams<U>(stream: tokio::net::TcpStream, remote: U, label: &str)
 where
-    U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
 {
-    let idle_for = idle_timeout();
-    let result = tokio::time::timeout(
-        idle_for,
-        tokio::io::copy_bidirectional_with_sizes(
-            &mut stream,
-            &mut remote,
-            STREAM_BUFFER_SIZE,
-            STREAM_BUFFER_SIZE,
-        ),
-    )
-    .await;
+    copy_streams_with_idle(stream, remote, label, idle_timeout()).await;
+}
 
-    match result {
-        Ok(Ok((up, down))) => {
-            crate::traffic::add_sent(up);
-            crate::traffic::add_recv(down);
-            tracing::debug!("{} done (up={} down={})", label, up, down);
+async fn copy_streams_with_idle<S, U>(mut stream: S, mut remote: U, label: &str, idle: Duration)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let activity = Notify::new();
+    let outcome: std::io::Result<()> = {
+        let (mut stream_read, mut stream_write) = tokio::io::split(&mut stream);
+        let (mut remote_read, mut remote_write) = tokio::io::split(&mut remote);
+        let up = pump_copy(&mut stream_read, &mut remote_write, true, &activity);
+        let down = pump_copy(&mut remote_read, &mut stream_write, false, &activity);
+        let watch = idle_watch_copy(&activity, idle);
+        tokio::pin!(up, down, watch);
+        tokio::select! {
+            res = &mut up => res,
+            res = &mut down => res,
+            _ = &mut watch => {
+                tracing::warn!("{} timed out after {:?} idle", label, idle);
+                Ok(())
+            }
         }
-        Ok(Err(e)) => {
-            tracing::warn!("{} stream error: {}", label, e);
+    };
+    let _ = stream.shutdown().await;
+    let _ = remote.shutdown().await;
+    if let Err(e) = outcome {
+        tracing::warn!("{} stream error: {}", label, e);
+    }
+}
+
+async fn pump_copy<R, W>(
+    mut reader: R,
+    mut writer: W,
+    sent: bool,
+    activity: &Notify,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; STREAM_BUFFER_SIZE];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
         }
-        Err(_) => {
-            tracing::warn!("{} timed out after {:?}", label, idle_for);
+        writer.write_all(&buf[..n]).await?;
+        if sent {
+            crate::traffic::add_sent(n as u64);
+        } else {
+            crate::traffic::add_recv(n as u64);
+        }
+        activity.notify_one();
+    }
+}
+
+async fn idle_watch_copy(activity: &Notify, idle: Duration) {
+    loop {
+        let sleep = tokio::time::sleep(idle);
+        tokio::pin!(sleep);
+        tokio::select! {
+            _ = &mut sleep => return,
+            _ = activity.notified() => {}
         }
     }
 }
@@ -651,16 +686,6 @@ mod tests {
         assert_eq!(find_header_end(b"GET / HTTP/1.1\r\n"), None);
     }
 
-    /// #45: the old 300 s cap reset quiet model/SSE calls mid-flight; the
-    /// CONNECT pipe now gets 30 min (60 min in gaming mode).
-    #[test]
-    fn connect_pipes_get_raised_idle_cap() {
-        assert_eq!(IDLE_TIMEOUT, Duration::from_secs(1800));
-        assert_eq!(GAMING_IDLE_TIMEOUT, Duration::from_secs(3600));
-        assert_eq!(idle_timeout_for(false), IDLE_TIMEOUT);
-        assert_eq!(idle_timeout_for(true), GAMING_IDLE_TIMEOUT);
-    }
-
     #[test]
     fn plain_http_keeps_end_to_end_headers() {
         let head = parse(
@@ -782,5 +807,51 @@ mod tests {
         assert!(!forwarded.to_ascii_lowercase().contains("proxy-connection"));
 
         proxy.stop().await.expect("proxy stop");
+    }
+
+    #[tokio::test]
+    async fn relay_keeps_active_stream_past_idle_and_closes_when_idle() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut app_side, stream_end) = tokio::io::duplex(64 * 1024);
+        let (mut remote_app, remote_end) = tokio::io::duplex(64 * 1024);
+        let idle = Duration::from_millis(150);
+        let task = tokio::spawn(copy_streams_with_idle(
+            stream_end,
+            remote_end,
+            "test",
+            idle,
+        ));
+
+        // Total activity lasts longer than `idle`, but no single gap reaches
+        // it: proves the timer resets instead of capping total duration.
+        for i in 0..6u8 {
+            app_side.write_all(&[i]).await.expect("app write");
+            let mut got = [0u8; 1];
+            tokio::time::timeout(Duration::from_secs(1), remote_app.read_exact(&mut got))
+                .await
+                .expect("remote read timed out")
+                .expect("remote read");
+            assert_eq!(got[0], i);
+
+            remote_app.write_all(&[i + 10]).await.expect("remote write");
+            app_side
+                .read_exact(&mut got)
+                .await
+                .expect("app read");
+            assert_eq!(got[0], i + 10);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("relay did not close after idle")
+            .expect("relay task panicked");
+    }
+
+    #[test]
+    fn idle_timeouts_allow_long_streaming_calls() {
+        assert_eq!(IDLE_TIMEOUT, Duration::from_secs(1800));
+        assert_eq!(GAMING_IDLE_TIMEOUT, Duration::from_secs(3600));
     }
 }

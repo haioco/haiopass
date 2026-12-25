@@ -28,9 +28,9 @@ use crate::gate::manager::SharedGateConfig;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Idle sessions are closed: UDP has no close handshake, so a vanished client
-/// would otherwise keep a tunnel session open forever. Generous on purpose —
-/// long model/SSE calls sit silent for minutes before the first response
-/// byte, and the old 300 s reset them mid-call (#45).
+/// would otherwise keep a tunnel session open forever. The default is also
+/// used for TCP: long model/SSE calls can stay silent for minutes before the
+/// first token, so closing at 5 minutes reset live connections (ECONNRESET).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Gaming mode keeps an idle UDP flow alive across a full match/round and
 /// allows more concurrent associations (console + launcher + game).
@@ -55,14 +55,8 @@ pub fn is_gaming_mode() -> bool {
     gaming()
 }
 
-/// Pure selector so tests can pin both branches without touching the
-/// process-wide gaming flag.
-fn idle_timeout_for(gaming: bool) -> Duration {
-    if gaming { GAMING_IDLE_TIMEOUT } else { IDLE_TIMEOUT }
-}
-
-fn udp_idle_timeout() -> Duration {
-    idle_timeout_for(gaming())
+fn idle_timeout() -> Duration {
+    if gaming() { GAMING_IDLE_TIMEOUT } else { IDLE_TIMEOUT }
 }
 const BUFFER_SIZE: usize = 32 * 1024;
 
@@ -311,8 +305,9 @@ async fn relay_tcp(mut client: TcpStream, tunnel: GateStream) -> Result<()> {
     let (mut tunnel_read, mut tunnel_write) = tokio::io::split(tunnel);
     let mut to_tunnel = vec![0u8; BUFFER_SIZE];
     let mut to_client = vec![0u8; BUFFER_SIZE];
+    let idle = idle_timeout();
     loop {
-        let step = tokio::time::timeout(IDLE_TIMEOUT, async {
+        let step = tokio::time::timeout(idle, async {
             tokio::select! {
                 result = client_read.read(&mut to_tunnel) => {
                     let n = result?;
@@ -335,7 +330,7 @@ async fn relay_tcp(mut client: TcpStream, tunnel: GateStream) -> Result<()> {
             Ok(Ok(false)) => break,
             Ok(Err(e)) => return Err(e.into()),
             Err(_) => {
-                tracing::debug!("SOCKS5 TCP session idle for {:?}, closing", IDLE_TIMEOUT);
+                tracing::debug!("SOCKS5 TCP session idle for {:?}, closing", idle);
                 break;
             }
         }
@@ -371,7 +366,7 @@ async fn run_udp_association(mut control: TcpStream, config: &SharedGateConfig) 
     let mut reply = Vec::with_capacity(4 + 16 + 2 + MAX_DATAGRAM);
     let mut chunk = vec![0u8; BUFFER_SIZE];
 
-    let idle_for = udp_idle_timeout();
+    let idle_for = idle_timeout();
     let idle = tokio::time::sleep(idle_for);
     tokio::pin!(idle);
 
@@ -453,17 +448,9 @@ async fn resolve(host: &str, port: u16) -> Option<SocketAddr> {
 mod tests {
     use super::*;
 
-    /// #45: the old 300 s idle budget reset quiet model/SSE calls
-    /// mid-flight; the default is now 30 min and gaming mode 60 min.
     #[test]
-    fn idle_timeouts_match_issue_targets() {
+    fn idle_timeouts_allow_long_streaming_calls() {
         assert_eq!(IDLE_TIMEOUT, Duration::from_secs(1800));
         assert_eq!(GAMING_IDLE_TIMEOUT, Duration::from_secs(3600));
-    }
-
-    #[test]
-    fn udp_idle_selects_gaming_mode() {
-        assert_eq!(idle_timeout_for(false), IDLE_TIMEOUT);
-        assert_eq!(idle_timeout_for(true), GAMING_IDLE_TIMEOUT);
     }
 }

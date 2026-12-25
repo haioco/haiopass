@@ -3,19 +3,6 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
-## 3.5.0-1 (beta) — long-call idle timeouts (#45)
-
-- **Relay idle timeouts raised (300 s → 1800 s, gaming 900 s → 3600 s)** across all three
-  relays — TUN `relay_tcp`/UDP, SOCKS5 (TCP and UDP associations) and the HTTP CONNECT
-  pipe — so long model/SSE calls that sit quiet for many minutes before the first response
-  byte (OpenCode, chat UIs) are no longer reset mid-call (`ECONNRESET`).
-- **ipstack flow lifetimes kept above relay idle teardown:** the TCP stack timeout still
-  derives as `idle + 120 s`, and the UDP flow lifetime now derives the same way instead of
-  the flat 120 s, so idle-but-healthy flows are closed gracefully by the relay rather than
-  dropped by the flow table (this also makes gaming mode's longer idle effective on TUN).
-- Unit tests added for the timeout values, gaming-mode selection and the stack invariant;
-  `cargo test --workspace --lib` passes (208 tests).
-
 ## 3.5.0-0 (beta) — Arena UI redesign
 
 - **Frameless macOS window:** decorations removed; the transparent window is clipped with the
@@ -50,6 +37,11 @@ The public release line continues from 2.0.6 as **3.0.0**.
   and IP stack; it is driven over a private Unix socket and exits (restoring everything) when
   the tunnel stops or the app closes. Switching between Proxy and Tunnel while connected
   restarts the connection in the new mode.
+- **Long model/SSE connections survive silence:** proxy and TUN relays closed
+  idle TCP sessions after 5 minutes, which reset live model/API calls that were
+  waiting for a long time-to-first-token (`ECONNRESET`). Default idle timeout is
+  now 30 minutes (60 in gaming mode), and the HTTP proxy times out on
+  inactivity instead of total connection duration.
 - **Tunnel DNS-rotation and blip recovery:** the helper now refreshes the gate `/32`
   exception route whenever the pinned address disappears from DNS (checked periodically and
   after failed gate dials), routing the lookup through the marked upstream resolver so it
