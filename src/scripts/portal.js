@@ -2653,9 +2653,11 @@ async function renderHomeCard(configSource, accountId) {
     setText('homeHgName', t('hgAccountUnavailable'));
     setText('homeHgUsage', '');
     setText('homeHgExpiry', '');
+    setText('homeHgPct', '0');
     const chip = $('homeHgStatus');
     if (chip) {
-      chip.textContent = '—';
+      const chipText = chip.querySelector('[data-hg-status-text]') || chip;
+      chipText.textContent = '—';
       chip.className = 'hg-chip';
     }
     return;
@@ -2673,7 +2675,8 @@ async function renderHomeCard(configSource, accountId) {
   );
   const chip = $('homeHgStatus');
   if (chip) {
-    chip.textContent = account.statusDisplay || account.status || '';
+    const chipText = chip.querySelector('[data-hg-status-text]') || chip;
+    chipText.textContent = account.statusDisplay || account.status || '';
     chip.className = `hg-chip ${
       account.category === 'active' ? 'ok' : account.category === 'expired' ? 'warn' : 'bad'
     }`;
@@ -2691,6 +2694,7 @@ function updateHomeQuota(account) {
   const percent = Number.isFinite(raw) && raw > 0 ? raw : total > 0 ? (used / total) * 100 : 0;
   const clamped = Math.max(0, Math.min(100, Math.round(percent)));
   fill.style.width = `${clamped}%`;
+  setText('homeHgPct', String(clamped));
   track.className = `hg-quota-track${clamped >= 100 ? ' bad' : clamped >= 85 ? ' warn' : ''}`;
   track.setAttribute('aria-valuenow', String(clamped));
   const usedGb = used / 1e9;

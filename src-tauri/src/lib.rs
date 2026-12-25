@@ -46,6 +46,72 @@ pub struct AppState {
     pub device: Arc<device::DeviceService>,
 }
 
+/// Round the native macOS window itself (not just the web content): clip the
+/// content view's layer with the same corner radius as `.app-shell` in CSS
+/// (28px), so the AppKit window frame/shadow follow the rounded shape.
+/// The window is frameless + transparent (tauri.conf.json), so without this
+/// the OS window stays square while only the inner content looks rounded.
+#[cfg(target_os = "macos")]
+fn apply_macos_corner_radius(window: &tauri::WebviewWindow, radius: f64) {
+    use std::ffi::{c_char, c_void, CString};
+
+    type Obj = *mut c_void;
+    type Sel = *mut c_void;
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend(obj: Obj, sel: Sel, ...) -> Obj;
+    }
+
+    unsafe {
+        let Ok(ns_window) = window.ns_window() else {
+            return;
+        };
+        if ns_window.is_null() {
+            return;
+        }
+        let sel = |name: &str| {
+            let c = CString::new(name).unwrap_or_default();
+            unsafe { sel_registerName(c.as_ptr()) }
+        };
+        let recv_obj: unsafe extern "C" fn(Obj, Sel) -> Obj =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_bool: unsafe extern "C" fn(Obj, Sel, bool) -> () =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_f64: unsafe extern "C" fn(Obj, Sel, f64) -> () =
+            std::mem::transmute(objc_msgSend as *const ());
+
+        let content_view = recv_obj(ns_window.cast(), sel("contentView"));
+        if content_view.is_null() {
+            return;
+        }
+        send_bool(content_view, sel("setWantsLayer:"), true);
+        let layer = recv_obj(content_view, sel("layer"));
+        if layer.is_null() {
+            return;
+        }
+        send_f64(layer, sel("setCornerRadius:"), radius);
+        send_bool(layer, sel("setMasksToBounds:"), true);
+
+        // Make the native window/theme frame itself transparent + clipped so the
+        // corners show the desktop (no square dark backing) and the window shadow
+        // is recomputed from the rounded shape.
+        let send_void: unsafe extern "C" fn(Obj, Sel) =
+            std::mem::transmute(objc_msgSend as *const ());
+        send_bool(ns_window.cast(), sel("setOpaque:"), false);
+        send_bool(ns_window.cast(), sel("setHasShadow:"), true);
+        let superview = recv_obj(content_view, sel("superview"));
+        if !superview.is_null() {
+            send_bool(superview, sel("setWantsLayer:"), true);
+            let slayer = recv_obj(superview, sel("layer"));
+            if !slayer.is_null() {
+                send_f64(slayer, sel("setCornerRadius:"), radius);
+                send_bool(slayer, sel("setMasksToBounds:"), true);
+            }
+        }
+        send_void(ns_window.cast(), sel("invalidateShadow"));
+    }
+}
+
 pub fn run() {
     // Privileged TUN helper mode: same executable, spawned by the GUI via
     // pkexec. Must run before Tauri/tracing/single-instance are initialised.
@@ -267,6 +333,11 @@ pub fn run() {
         .setup(move |app| {
             let app_handle = app.handle().clone();
             let state = state.clone();
+
+            #[cfg(target_os = "macos")]
+            if let Some(main_window) = app.get_webview_window("main") {
+                apply_macos_corner_radius(&main_window, 28.0);
+            }
 
             let tray_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
