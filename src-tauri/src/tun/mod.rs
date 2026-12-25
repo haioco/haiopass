@@ -64,8 +64,14 @@ use fakeip::{is_fake_ip, FakeIpPool};
 /// MTU; 64 KiB covers jumbo DNS responses too.
 const UDP_BUF: usize = 65535;
 const STREAM_BUF: usize = 32 * 1024;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-const GAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
+/// Idle relays are torn down after this long without traffic in either
+/// direction. Long model/SSE calls (OpenCode and friends) legitimately sit
+/// silent for many minutes before the first response byte, so this is
+/// deliberately generous — the old 300 s reset them mid-call (#45).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
+/// Gaming mode keeps idle flows alive across lobbies, matches and long
+/// rounds instead of the default idle budget.
+const GAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const GATE_DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const GATE_ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(60);
@@ -78,12 +84,18 @@ const GATE_DIAL_TOTAL_BUDGET: Duration = Duration::from_secs(10);
 const GATE_DIAL_BACKOFF_MS: [u64; 3] = [250, 500, 1000];
 const GATE_DIAL_MAX_ATTEMPTS: usize = GATE_DIAL_BACKOFF_MS.len() + 1;
 
-fn idle_timeout() -> Duration {
-    if crate::proxy::socks5::is_gaming_mode() {
+/// Pure selector so tests can pin both branches without touching the
+/// process-wide gaming flag.
+fn idle_timeout_for(gaming: bool) -> Duration {
+    if gaming {
         GAMING_IDLE_TIMEOUT
     } else {
         IDLE_TIMEOUT
     }
+}
+
+fn idle_timeout() -> Duration {
+    idle_timeout_for(crate::proxy::socks5::is_gaming_mode())
 }
 
 /// DNS/gateway address on the TUN subnet (see routes::TUN_ADDR). Defined
@@ -1150,7 +1162,12 @@ fn ipstack_config() -> ipstack::IpStackConfig {
     // get a graceful FIN from the relay instead of a RST from here.
     tcp_config.timeout = idle_timeout() + Duration::from_secs(120);
     config.with_tcp_config(tcp_config);
-    config.udp_timeout(Duration::from_secs(120));
+    // Same invariant for UDP: the stack's flow lifetime must stay above the
+    // relay's idle teardown, or the flow table silently drops idle-but-
+    // healthy flows (game lobbies) before our relay — which owns the gate
+    // session — decides they are over. The old flat 120 s also made gaming
+    // mode's longer idle pointless on TUN.
+    config.udp_timeout(idle_timeout() + Duration::from_secs(120));
     config
 }
 
@@ -1696,5 +1713,28 @@ mod tests {
         assert_eq!(got_up, up);
         assert_eq!(got_down, down);
         relay.abort();
+    }
+
+    /// #45: the old 300 s idle budget tore down quiet model/SSE calls
+    /// mid-flight; the default is now 30 min and gaming mode 60 min.
+    #[test]
+    fn relay_idle_timeouts_are_raised_for_long_streams() {
+        assert_eq!(IDLE_TIMEOUT, Duration::from_secs(1800));
+        assert_eq!(GAMING_IDLE_TIMEOUT, Duration::from_secs(3600));
+        assert_eq!(idle_timeout_for(false), IDLE_TIMEOUT);
+        assert_eq!(idle_timeout_for(true), GAMING_IDLE_TIMEOUT);
+    }
+
+    /// The ipstack flow lifetime must stay above the relay's idle teardown
+    /// (graceful FIN from the relay, not a RST/drop from the flow table).
+    #[test]
+    fn stack_flow_timeouts_stay_above_relay_idle_teardown() {
+        for gaming in [false, true] {
+            let relay_idle = idle_timeout_for(gaming);
+            let stack = relay_idle + Duration::from_secs(120);
+            assert!(stack > relay_idle);
+        }
+        assert_eq!(IDLE_TIMEOUT + Duration::from_secs(120), Duration::from_secs(1920));
+        assert_eq!(GAMING_IDLE_TIMEOUT + Duration::from_secs(120), Duration::from_secs(3720));
     }
 }

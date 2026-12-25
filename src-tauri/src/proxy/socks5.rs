@@ -28,11 +28,13 @@ use crate::gate::manager::SharedGateConfig;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Idle sessions are closed: UDP has no close handshake, so a vanished client
-/// would otherwise keep a tunnel session open forever.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// would otherwise keep a tunnel session open forever. Generous on purpose —
+/// long model/SSE calls sit silent for minutes before the first response
+/// byte, and the old 300 s reset them mid-call (#45).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Gaming mode keeps an idle UDP flow alive across a full match/round and
 /// allows more concurrent associations (console + launcher + game).
-const GAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
+const GAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 const MAX_ASSOCIATIONS: usize = 128;
 const GAMING_MAX_ASSOCIATIONS: usize = 512;
 
@@ -53,8 +55,14 @@ pub fn is_gaming_mode() -> bool {
     gaming()
 }
 
+/// Pure selector so tests can pin both branches without touching the
+/// process-wide gaming flag.
+fn idle_timeout_for(gaming: bool) -> Duration {
+    if gaming { GAMING_IDLE_TIMEOUT } else { IDLE_TIMEOUT }
+}
+
 fn udp_idle_timeout() -> Duration {
-    if gaming() { GAMING_IDLE_TIMEOUT } else { IDLE_TIMEOUT }
+    idle_timeout_for(gaming())
 }
 const BUFFER_SIZE: usize = 32 * 1024;
 
@@ -438,5 +446,24 @@ async fn resolve(host: &str, port: u16) -> Option<SocketAddr> {
     match tokio::net::lookup_host((host, port)).await {
         Ok(mut addrs) => addrs.next(),
         Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #45: the old 300 s idle budget reset quiet model/SSE calls
+    /// mid-flight; the default is now 30 min and gaming mode 60 min.
+    #[test]
+    fn idle_timeouts_match_issue_targets() {
+        assert_eq!(IDLE_TIMEOUT, Duration::from_secs(1800));
+        assert_eq!(GAMING_IDLE_TIMEOUT, Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn udp_idle_selects_gaming_mode() {
+        assert_eq!(idle_timeout_for(false), IDLE_TIMEOUT);
+        assert_eq!(idle_timeout_for(true), GAMING_IDLE_TIMEOUT);
     }
 }

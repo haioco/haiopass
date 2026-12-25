@@ -11,7 +11,26 @@ use super::socks;
 use crate::config::GateConfig;
 use crate::gate::manager::SharedGateConfig;
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// A CONNECT pipe is closed after this long. Generous on purpose: long
+/// model/SSE calls sit silent for minutes before the first response byte,
+/// and the old 300 s reset them mid-call (#45). Gaming mode gets
+/// GAMING_IDLE_TIMEOUT, shared with the SOCKS5/TUN relays.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
+const GAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Pure selector so tests can pin both branches without touching the
+/// process-wide gaming flag.
+fn idle_timeout_for(gaming: bool) -> Duration {
+    if gaming {
+        GAMING_IDLE_TIMEOUT
+    } else {
+        IDLE_TIMEOUT
+    }
+}
+
+fn idle_timeout() -> Duration {
+    idle_timeout_for(super::socks5::is_gaming_mode())
+}
 /// Larger than tokio's 8 KiB default: the tunnel carries TLS records and
 /// media, where a bigger buffer cuts syscalls and wake-ups noticeably.
 const STREAM_BUFFER_SIZE: usize = 32 * 1024;
@@ -418,8 +437,9 @@ async fn copy_streams<U>(mut stream: tokio::net::TcpStream, mut remote: U, label
 where
     U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let idle_for = idle_timeout();
     let result = tokio::time::timeout(
-        IDLE_TIMEOUT,
+        idle_for,
         tokio::io::copy_bidirectional_with_sizes(
             &mut stream,
             &mut remote,
@@ -439,7 +459,7 @@ where
             tracing::warn!("{} stream error: {}", label, e);
         }
         Err(_) => {
-            tracing::warn!("{} timed out after {:?}", label, IDLE_TIMEOUT);
+            tracing::warn!("{} timed out after {:?}", label, idle_for);
         }
     }
 }
@@ -629,6 +649,16 @@ mod tests {
     fn header_end_is_found_at_crlfcrlf() {
         assert_eq!(find_header_end(b"GET / HTTP/1.1\r\n\r\nbody"), Some(18));
         assert_eq!(find_header_end(b"GET / HTTP/1.1\r\n"), None);
+    }
+
+    /// #45: the old 300 s cap reset quiet model/SSE calls mid-flight; the
+    /// CONNECT pipe now gets 30 min (60 min in gaming mode).
+    #[test]
+    fn connect_pipes_get_raised_idle_cap() {
+        assert_eq!(IDLE_TIMEOUT, Duration::from_secs(1800));
+        assert_eq!(GAMING_IDLE_TIMEOUT, Duration::from_secs(3600));
+        assert_eq!(idle_timeout_for(false), IDLE_TIMEOUT);
+        assert_eq!(idle_timeout_for(true), GAMING_IDLE_TIMEOUT);
     }
 
     #[test]
