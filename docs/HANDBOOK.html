@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HaioBypass — Handbook &amp; Architecture</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2330; --line:#30363d;
+    --text:#e6edf3; --muted:#9aa7b4; --accent:#58a6ff; --accent2:#3fb950;
+    --warn:#d29922; --bad:#f85149; --code:#0a0e14;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;font-family:-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+       background:var(--bg);color:var(--text);line-height:1.65;font-size:15.5px}
+  .layout{display:flex;min-height:100vh}
+  nav{width:270px;flex:0 0 270px;background:var(--panel);border-right:1px solid var(--line);
+      padding:22px 0;position:sticky;top:0;height:100vh;overflow-y:auto}
+  nav .brand{padding:0 20px 14px;border-bottom:1px solid var(--line);margin-bottom:12px}
+  nav .brand b{font-size:19px;color:#fff}
+  nav .brand span{display:block;color:var(--muted);font-size:12.5px;margin-top:2px}
+  nav a{display:block;color:var(--muted);text-decoration:none;padding:7px 20px;font-size:14px}
+  nav a:hover{color:var(--accent);background:var(--panel2)}
+  nav a.sub{padding-left:36px;font-size:13px}
+  nav .grp{padding:14px 20px 4px;font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--warn)}
+  main{flex:1;max-width:1000px;padding:36px 44px 80px}
+  h1{font-size:32px;margin:0 0 6px;color:#fff}
+  h2{font-size:23px;margin:44px 0 12px;padding-bottom:8px;border-bottom:2px solid var(--line);color:#fff}
+  h3{font-size:17.5px;margin:26px 0 8px;color:var(--accent)}
+  p{margin:8px 0}
+  ul,ol{margin:8px 0 8px 22px;padding:0}
+  li{margin:4px 0}
+  code{background:var(--code);border:1px solid var(--line);border-radius:4px;padding:1px 6px;
+       font-family:"Cascadia Code",Consolas,"DejaVu Sans Mono",monospace;font-size:13px;color:#a5d6ff}
+  pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:14px 16px;
+      overflow-x:auto;font-size:13px;line-height:1.55}
+  pre code{background:none;border:none;padding:0;color:#c9d1d9}
+  table{border-collapse:collapse;width:100%;margin:14px 0;font-size:14px}
+  th,td{border:1px solid var(--line);padding:8px 11px;text-align:left;vertical-align:top}
+  th{background:var(--panel2);color:#fff}
+  tr:nth-child(even) td{background:rgba(255,255,255,.02)}
+  .lead{color:var(--muted);font-size:16.5px;max-width:780px}
+  .callout{border-radius:8px;padding:13px 16px;margin:16px 0;border:1px solid var(--line);background:var(--panel)}
+  .callout b.t{color:var(--accent2)}
+  .callout.warn b.t{color:var(--warn)}
+  .callout.bad{border-color:#6e2b28}
+  .callout.bad b.t{color:var(--bad)}
+  .pill{display:inline-block;border:1px solid var(--line);background:var(--panel2);border-radius:999px;
+        padding:1px 10px;font-size:12px;color:var(--muted);margin-right:6px}
+  .ok{color:var(--accent2)} .bad{color:var(--bad)} .warn{color:var(--warn)}
+  footer{margin-top:60px;color:var(--muted);font-size:13px;border-top:1px solid var(--line);padding-top:16px}
+  @media (max-width:900px){nav{display:none} main{padding:24px 18px 60px}}
+</style>
+</head>
+<body>
+<div class="layout">
+<nav>
+  <div class="brand"><b>HaioBypass</b><span>Handbook &amp; Architecture · v3.4.0-9 beta</span></div>
+  <a href="#overview">1 · Overview</a>
+  <a href="#quickstart">2 · Quick start</a>
+  <a href="#usage">3 · Using the app</a>
+  <a href="#modes">4 · Proxy mode vs Tunnel mode</a>
+  <a href="#routing">5 · How routing decides</a>
+  <div class="grp">Architecture</div>
+  <a href="#arch">6 · System architecture</a>
+  <a href="#client">7 · Desktop client internals</a>
+  <a href="#tun">8 · TUN engine in detail</a>
+  <a href="#reliability">9 · Reliability tuning</a>
+  <a href="#headless">10 · Headless servers</a>
+  <div class="grp">Server</div>
+  <a href="#noghte">11 · Nogh­te server (trojan)</a>
+  <a href="#whitelist">12 · Domain whitelist</a>
+  <a href="#release">13 · Build &amp; release</a>
+  <div class="grp">Operations</div>
+  <a href="#troubleshoot">14 · Troubleshooting</a>
+  <a href="#cheatsheet">15 · Command cheat sheet</a>
+  <a href="#security">16 · Security notes</a>
+</nav>
+
+<main>
+<h1>HaioBypass — Handbook &amp; Architecture</h1>
+<p class="lead">Selective anti-sanction tunnel for desktop and servers: only the domains that block
+Iranian IPs go through the HaioGate (trojan) tunnel; everything else stays direct. This handbook
+covers daily use, the full client architecture, and the noghte trojan server on
+<code>tahrim.haiocloud.com</code>. Current line: <b>3.4.0-9 beta</b> (GitHub prerelease).</p>
+<p>
+  <span class="pill">Repo: haioco/haiopass</span><span class="pill">Server: tahrim.haiocloud.com</span>
+  <span class="pill">Whitelist: tools.haiocloud.com/domains.txt</span><span class="pill">Panel: my.haio.ir</span>
+</p>
+
+<h2 id="overview">1 · Overview — what it is, what it is not</h2>
+<p>Many international services — Google AI / Gemini / AI Studio, GitHub, Docker Hub, npm, PyPI,
+Cursor, Claude, cloud consoles and more — refuse requests from Iranian IP addresses. HaioBypass
+routes <b>only those sanctioned destinations</b> through your HaioGate account and leaves all other
+traffic (domestic sites, banking, streaming, services that already work from Iran) untouched.</p>
+<ul>
+  <li><b>It is not a full-device VPN.</b> In Proxy mode nothing leaves the machine except through the
+      local proxy listeners. In Tunnel mode a userspace TUN stack applies the same allowlist rule.</li>
+  <li><b>It is not a censorship bypass.</b> YouTube, X, Instagram, Telegram and similar are filtered
+      <i>inside</i> Iran, not sanctioned from outside; they are not in the allowlist and are never
+      tunneled (enforced on the server side too — see §12).</li>
+  <li><b>One account = one link.</b> The same single access link is used on every device; there is no
+      second user or team seat.</li>
+  <li><b>No kernel driver.</b> Proxy mode is plain loopback listeners. Tunnel mode runs a userspace IP
+      stack (<code>ipstack</code>) over a TUN interface, alive only while the tunnel is on.</li>
+</ul>
+
+<h2 id="quickstart">2 · Quick start</h2>
+<ol>
+  <li>Download the installer for your platform from
+      <a href="https://github.com/haioco/haiopass/releases/latest" style="color:var(--accent)">GitHub Releases</a>
+      (beta builds are prereleases and never auto-update stable installs).</li>
+  <li>Install it. Windows/macOS builds are currently <b>unsigned</b> — expect SmartScreen / Gatekeeper
+      warnings until SignPath signing is enabled.</li>
+  <li>Sign in with your Haio account, or paste your existing access link.</li>
+  <li>Turn the tunnel on. In Tunnel mode the app asks for the administrator password <b>once</b>
+      (pkexec on Linux, UAC on Windows, admin prompt on macOS) — only the small <code>--tun-helper</code>
+      process runs elevated; the GUI itself always stays an unprivileged user process.</li>
+  <li>The home card shows the <b>real</b> state (see §3) and your remaining traffic quota.</li>
+  <li>If an app ignores the system proxy in Proxy mode, use <b>Settings → Run app through tunnel</b>,
+      or switch to Tunnel mode.</li>
+</ol>
+<table>
+  <tr><th>Platform</th><th>Artifacts</th><th>Notes</th></tr>
+  <tr><td>Windows 10/11 x64</td><td>NSIS setup.exe, MSI</td><td>Mainline build</td></tr>
+  <tr><td>Windows 10/11 x86</td><td>setup.exe, MSI, portable zip</td><td>Build available, not yet runtime-verified</td></tr>
+  <tr><td>Windows 7/8 x64</td><td><code>HaioBypassWin7</code> setup/MSI/portable zip</td><td>Separate build; auto-update disabled. Clean Win7 needs WebView2 109 (Evergreen bootstrapper does not support Win7)</td></tr>
+  <tr><td>macOS 11+ (Apple Silicon &amp; Intel)</td><td>DMG + app tarball</td><td>Unsigned</td></tr>
+  <tr><td>Linux x86_64</td><td><code>.deb</code>, <code>.rpm</code>, AppImage</td><td>Tunnel mode is Linux-first (beta), now also Win/mac</td></tr>
+  <tr><td>Linux servers</td><td><code>haiobypass-headless</code> binary</td><td>No GUI/WebKit — see §10</td></tr>
+</table>
+
+<h2 id="usage">3 · Using the app</h2>
+<h3>Connection state (honest, not “port is open”)</h3>
+<p>The app periodically sends a <b>real request through the tunnel</b> and reports what actually happened:</p>
+<table>
+  <tr><th>State</th><th>Meaning</th><th>Typical action</th></tr>
+  <tr><td><span class="ok">Connected</span></td><td>Local proxy up <i>and</i> gate handshake/auth probe succeeded</td><td>—</td></tr>
+  <tr><td>Verifying</td><td>Probing the gate</td><td>Wait a few seconds</td></tr>
+  <tr><td>Key rejected</td><td>Gate answered but rejected the password/link</td><td>Re-sign-in / refresh the access link</td></tr>
+  <tr><td>Server unreachable</td><td>Local proxy alive, gate TCP/TLS probe failing</td><td>Reconnect; see §14 — often a burst or server restart, usually transient</td></tr>
+  <tr><td>Proxy off</td><td>Tunnel toggled off</td><td>Turn on from the home switch</td></tr>
+</table>
+<h3>Home screen</h3>
+<ul>
+  <li><b>Proxy / Tunnel switch</b> — picks the transport (synced with Settings). Switching while
+      connected restarts the connection in the new mode.</li>
+  <li><b>Quota card</b> — used/total traffic, percentage, days left, renew button for the logged-in account.</li>
+  <li><b>Traffic &amp; bandwidth meter</b> — live up/down rates and session totals (HTTP proxy + SOCKS5 + TUN
+      together), polled once a second while connected, hidden when disconnected.</li>
+  <li><b>Gaming mode</b> — more UDP associations (for game relaying) and a longer idle timeout (1 h vs 30 min).</li>
+</ul>
+<h3>Per-app routing &amp; dev presets</h3>
+<ul>
+  <li>Save the apps you use through the tunnel; launch each with one click. Chromium/Electron apps get
+      their proxy flags automatically; a running instance can be closed and relaunched. Linux AppImage,
+      Flatpak and Snap apps are supported.</li>
+  <li>Dev-tool presets set env vars for Gradle, Maven, npm, pip, git, Docker, Go and curl.</li>
+  <li><b>iPhone setup:</b> QR code of your existing single link for Streisand / Shadowrocket / Happ.</li>
+</ul>
+<h3>Diagnostics</h3>
+<p>One-click diagnostics reports ports, probe state, domain-list size and recent logs — <b>the password
+is never included</b>. Self-healing ports: one running instance only; if the preferred port
+(11032-family) is taken, the next free port is chosen automatically (and Windows reserved ranges can
+be repaired with one click).</p>
+
+<h2 id="modes">4 · Proxy mode vs Tunnel mode</h2>
+<table>
+  <tr><th></th><th>Proxy mode</th><th>Tunnel mode (TUN)</th></tr>
+  <tr><td>Capture method</td><td>OS proxy settings (Windows registry, Linux gsettings/KDE, macOS <code>networksetup</code>) + env vars for launched apps</td><td>Virtual interface (<code>haio0</code> on Linux, WinTun, <code>utun*</code>) becomes the default route; all IPv4 traffic enters a userspace IP stack</td></tr>
+  <tr><td>Apps covered</td><td>Proxy-aware apps only</td><td><b>Everything</b> — including apps/games that ignore proxy settings; no per-app launch needed</td></tr>
+  <tr><td>Elevation</td><td>None</td><td>Helper process elevated once (pkexec / UAC / osascript); GUI stays unprivileged</td></tr>
+  <tr><td>DNS</td><td>System DNS; proxy resolves tunnel targets itself</td><td>Fake-IP DNS on <code>10.231.231.1</code>: allowlisted names get <code>198.18.0.0/15</code> placeholder IPs, real resolution happens inside the tunnel</td></tr>
+  <tr><td>Scope</td><td>TCP (+ UDP via SOCKS5 associate)</td><td>IPv4 TCP/UDP. IPv6 is <b>not</b> captured (bypasses the TUN — relevant for some CDNs)</td></tr>
+  <tr><td>Teardown</td><td>Listeners close, OS proxy removed</td><td>Helper restores routes/DNS on stop, app exit, signal, or control-socket EOF; persisted <code>tun-routes.json</code> enables stale cleanup after a crash</td></tr>
+</table>
+
+<h2 id="routing">5 · How routing decides (the allowlist)</h2>
+<pre><code>App / browser ── system proxy, env proxy, or TUN default route
+        │
+        ▼
+HaioBypass routing decision (domain allowlist, suffix match)
+        ├── sanctioned domain ──► HaioGate tunnel (trojan over TLS :443) ──► internet
+        └── anything else ─────► direct</code></pre>
+<ul>
+  <li>The list is fetched <b>hourly</b> from <code>tools.haiocloud.com/domains.txt</code> (~2,100 domains),
+      normalized (lowercase, no wildcards) and cached. Matching is <b>suffix-based</b>:
+      <code>ends_with(".domain")</code> — a bare domain covers its subdomains.</li>
+  <li>The same file is enforced on the <b>server</b> at <code>/etc/trojan/domains.txt</code> (§12), so even a
+      tampered client cannot tunnel arbitrary hosts through HaioGate.</li>
+  <li>Non-allowlisted APIs (e.g. <code>models.dev</code>, domestic services) intentionally go direct —
+      “works without the tunnel” is the expected behaviour, not a bug.</li>
+</ul>
+
+<h2 id="arch">6 · System architecture</h2>
+<pre><code>┌──────────────────────────── CLIENT (this repo) ────────────────────────────┐
+│ GUI process (UNPRIVILEGED, Tauri 2 + Rust)                                  │
+│  src/            vanilla JS frontend (index.html, styles, scripts/*)       │
+│  src-tauri/                                                              │
+│    app/          commands, events, proxy lifecycle, health monitor         │
+│    portal/         Haio account login, quota, device enrollment            │
+│    config/         state.json storage, access-link parser                  │
+│    domains/        allowlist fetch / normalize / fallback cache            │
+│    gate/           HaioGate client: trojan dial, TLS, UDP, auth probe      │
+│    proxy/          HTTP CONNECT, SOCKS5(+UDP), router, PAC                 │
+│    osproxy/        OS proxy (registry/gsettings/networksetup), QUIC block  │
+│    appproxy/       per-app launch + dev-tool presets                       │
+│    health.rs       connection state machine (probe + deep probe)           │
+│    netfix.rs       free-port picking, Windows reserved-range repair        │
+│    └─ tun/         (Tunnel mode) controller over Unix socket / loopback    │
+│                                                                            │
+│  tun-helper process (ELEVATED, same binary, --tun-helper flag)             │
+│    owns TUN device, routes, DNS takeover, SO_MARK sockets, ipstack stack   │
+└───────────────────────────────────┬────────────────────────────────────────┘
+                                    │  trojan over TLS :443
+                                    │  (password + CMD + address + payload)
+┌───────────────────────────────────▼────────────────────────────────────────┐
+│ GATE — tahrim.haiocloud.com  (noghte, §11)                                  │
+│  trojan-gfw fork 1.16.0 · systemd trojan.service · MySQL user auth         │
+│  domain whitelist enforcement · camouflage fallback web server             │
+│  trojan-nodes-db-1 (docker MySQL) · trojan-db-guard (restart watcher)      │
+└───────────────────────────────────┬────────────────────────────────────────┘
+                                    │  real destination
+                                    ▼
+                                 internet
+        ▲
+        └── tools.haiocloud.com/domains.txt  (master whitelist, hourly fetch)</code></pre>
+<h3>State files (client)</h3>
+<table>
+  <tr><th>File</th><th>Contents</th></tr>
+  <tr><td><code>~/.haiobypass/state.json</code></td><td>enabled, mode (tun/proxy), proxy ports, gaming mode, gate server/SNI, cached domain count. Contains the access credential — never share it, never paste it into tickets/logs.</td></tr>
+  <tr><td><code>~/.haiobypass/tun-routes.json</code></td><td>Pre-TUN gateway/device, pinned gate IP (/32 exception), DNS takeover hints. Used to restore/clean up after crashes. Absent while the tunnel is off.</td></tr>
+  <tr><td>App log (journal / log file)</td><td>Startup, tunnel set/cleared, health failures, domain fetches. Passwords are never logged.</td></tr>
+</table>
+
+<h2 id="client">7 · Desktop client internals</h2>
+<h3>Gate client (<code>gate/</code>) — the trojan wire format</h3>
+<p>One shared <code>GateConfig</code> (server, port, password) lives in a manager; every outbound socket
+(TUN flows, HTTP proxy, SOCKS5, UDP) dials through the same <code>open()</code> path:</p>
+<ol>
+  <li>TCP connect to the gate (10 s timeout), then TLS handshake with SNI (10 s).</li>
+  <li>Send the trojan request: <code>hex(SHA224(password)) CRLF CMD ATYP ADDR PORT CRLF payload</code>.</li>
+  <li><b>Traps that have caused outages</b> (do not “fix” them): there is <b>no CRLF between CMD and the
+      address</b>, and <b>no server status/reply byte</b> — the stream is a raw pipe immediately after the
+      request; reading a reply byte eats the first payload byte of every connection.</li>
+  <li>Probes (<code>probe</code> / deep auth probe via the gate to a generate-204 host) use the same dial
+      but only report reachability/auth.</li>
+</ol>
+<h3>Local proxies (<code>proxy/</code>)</h3>
+<ul>
+  <li><b>HTTP proxy</b> — CONNECT handling; the router checks the allowlist per request.</li>
+  <li><b>SOCKS5</b> — TCP + UDP associate (used by games and by tools that speak SOCKS).</li>
+  <li><b>Router</b> — single decision point: allowlisted → gate dial; everything else → direct dial.</li>
+  <li><b>PAC</b> — generated PAC file for apps that prefer system PAC over a fixed proxy.</li>
+</ul>
+<h3>Health monitor</h3>
+<ul>
+  <li>Every <b>30 s</b>: TCP check of the local listener + gate TLS probe. Every <b>5 min</b> a deep probe
+      (real request through the tunnel to a 204 endpoint).</li>
+  <li><code>ServerUnreachable</code> is retried once after 700 ms; ≥3 consecutive failures raise
+      <code>health:failed</code> to the UI. There is deliberately <b>no silent auto-restart</b> of the
+      in-process client — the app tells the user to reconnect instead.</li>
+  <li>Typical log line: <code>Health check failed (state=ServerUnreachable, http=true, tunnel=false,
+      failures=N)</code> — <code>http=true</code> means the local side is fine and the gate leg is down/refusing.</li>
+</ul>
+<h3>Modules map</h3>
+<table>
+  <tr><th>Path</th><th>Role</th></tr>
+  <tr><td><code>main.rs / lib.rs</code></td><td>Entry point, Tauri setup, AppState, startup reconciliation</td></tr>
+  <tr><td><code>app/</code></td><td>Tauri commands, events, proxy lifecycle, health monitor loop</td></tr>
+  <tr><td><code>config/</code></td><td>State storage, access-link (URL) parser</td></tr>
+  <tr><td><code>gate/</code></td><td>Trojan client: dial smoothing limiter, TLS, UDP, probes</td></tr>
+  <tr><td><code>proxy/</code></td><td>HTTP CONNECT, SOCKS5, UDP relay, router, PAC</td></tr>
+  <tr><td><code>domains/</code></td><td>Allowlist fetch, normalization, on-disk fallback</td></tr>
+  <tr><td><code>osproxy/</code></td><td>OS proxy configuration; QUIC (UDP/443) block attempt</td></tr>
+  <tr><td><code>tun/</code></td><td>TUN engine: device, fake-IP DNS, routes per OS, helper protocol</td></tr>
+  <tr><td><code>portal/ device/</code></td><td>Account session, quota, device identity &amp; enrollment</td></tr>
+  <tr><td><code>src/</code> (frontend)</td><td>Vanilla JS UI: main, portal, settings, i18n, theme</td></tr>
+</table>
+
+<h2 id="tun">8 · TUN engine in detail</h2>
+<p>Why it exists: apps and games that ignore system proxy settings still route selectively — no per-app
+launch, no manual proxy bridge.</p>
+<h3>Packet path</h3>
+<ol>
+  <li>Default route moves to the TUN device (point-to-point on Linux; two <code>/1</code> routes on
+      Windows/macOS to avoid replacing the real default).</li>
+  <li>Userspace IP stack (<code>ipstack</code>: MTU 1500, MSS 1460, 256 KB read buffer, 512 KB unacked cap)
+      terminates TCP/UDP flows. DNS queries for allowlisted names are answered with fake IPs
+      (<code>198.18.0.0/15</code>); the stack maps fake-IP → hostname when the flow arrives.</li>
+  <li>Per flow: router decides tunnel vs direct. Tunnel flows are <b>re-dialed</b> as fresh trojan
+      connections to the gate; direct flows are dialed out the physical interface.</li>
+  <li>Relays copy both directions concurrently and close only after <b>1800 s of inactivity</b>
+      (3600 s in gaming mode) — see §9.</li>
+</ol>
+<h3>Loop avoidance (the subtle part)</h3>
+<table>
+  <tr><th>Concern</th><th>Linux</th><th>Windows</th><th>macOS</th></tr>
+  <tr><td>Device</td><td><code>/dev/net/tun</code> (<code>haio0</code>)</td><td>WinTun (<code>wintun.dll</code> embedded)</td><td><code>utun*</code> (kernel picks unit)</td></tr>
+  <tr><td>Address</td><td><code>10.231.231.2/30</code></td><td><code>10.231.231.2/30</code> via netsh</td><td><code>10.231.231.2 ↔ 10.231.231.1</code> via ifconfig</td></tr>
+  <tr><td>Original default</td><td>Kept in table 100, <code>fwmark 1</code> rule</td><td>Captured via <code>Get-NetRoute</code></td><td>Captured via <code>route -n get default</code></td></tr>
+  <tr><td>Engine sockets</td><td><code>SO_MARK=1</code> → table 100 (original gateway)</td><td><code>IP_UNICAST_IF</code> physical index</td><td><code>IP_BOUND_IF</code> physical index</td></tr>
+  <tr><td>Gate exception</td><td><code>/32</code> via original gateway, outside TUN</td><td><code>/32</code> via original gateway/interface</td><td><code>route add -host</code> via original gateway</td></tr>
+  <tr><td>DNS capture</td><td><code>resolvectl</code> link DNS (runtime-only) else <code>/etc/resolv.conf</code> takeover with backup</td><td>Adapter DNS + NRPT rule (<code>.</code> → 10.231.231.1)</td><td><code>scutil</code> DynamicStore service DNS</td></tr>
+  <tr><td>Elevation</td><td>pkexec same binary <code>--tun-helper</code></td><td>UAC <code>runas</code>; helper reconnects over loopback TCP with random per-launch token</td><td><code>osascript … with administrator privileges</code></td></tr>
+  <tr><td>Cleanup</td><td colspan="3"><code>tun-routes.json</code> persisted; stale routes/DNS/adapter removed on helper start; helper restores everything on shutdown/signal/socket EOF</td></tr>
+</table>
+<div class="callout warn"><b class="t">Gate-IP pinning hazard:</b> the gate's <code>/32</code> exception route is
+pinned to one resolved IPv4 at tunnel start. If gate DNS rotates to a new IP while the tunnel is up,
+the new IP would route <i>into</i> the TUN (a loop) and the gate looks dead. The helper therefore
+re-resolves the gate every 60 s (via a marked upstream DNS socket that bypasses the TUN) and moves
+the <code>/32</code> when the pinned IP disappears from DNS. Gate <i>client</i> sockets are unmarked and rely
+on this exception route — this is by design.</div>
+
+<h2 id="reliability">9 · Reliability tuning (what the defaults are and why)</h2>
+<p>These numbers were debugged from live <code>ECONNRESET</code> reports (long OpenCode/model calls dying
+mid-stream). They are intentional — change with care:</p>
+<table>
+  <tr><th>Knob</th><th>Default</th><th>Why</th></tr>
+  <tr><td>Relay idle timeout (TUN/SOCKS/HTTP)</td><td><b>1800 s</b> (gaming: 3600 s), activity-based</td><td>Was 300 s: any model/SSE call silent &gt;5 min (long time-to-first-token) was reset by our own relay. Now the timer resets on <i>any</i> traffic in either direction; dead peers still close when the remote closes.</td></tr>
+  <tr><td>ipstack TCP timeout</td><td>idle + 120 s (min above relay)</td><td>The stack's own 60 s default used to RST long silent calls even when the relay was patient.</td></tr>
+  <tr><td>Concurrent gate dials</td><td><b>8</b> handshakes in flight, 15 s queue</td><td>Packet captures showed the gate/in-path refusing ~9% of SYNs during connection bursts (parallel OpenCode sessions). Smoothing the burst beats hammering. Established streams are unaffected.</td></tr>
+  <tr><td>TUN gate-dial retry (on failure)</td><td><b>7 attempts, 30 s total budget</b>, backoff 0.25→6 s, 6 s per attempt; gate route refresh attempted between tries</td><td>Was ~2 s effective give-up: a short refusal burst reset the app connection (ECONNRESET). 30 s still bounds a real outage.</td></tr>
+  <tr><td>Gate route refresh</td><td>Every 60 s + on dial failure (2 s throttle)</td><td>Handles gate DNS rotation (§8 callout).</td></tr>
+  <tr><td>Health monitor</td><td>30 s tick, deep probe 5 min</td><td>Honest state without spamming the gate.</td></tr>
+</table>
+<div class="callout"><b class="t">Reading a capture correctly:</b> an idle TLS socket with <i>no request sent</i>
+dies after ~60 s on Cloudflare-class servers — that is far-server behaviour, not our bug (verified
+with a direct-path control). Judge relay timeouts only on connections that carried a real request.</div>
+
+<h2 id="headless">10 · Headless servers</h2>
+<p><code>haiobypass-headless</code> is the same selective proxy as a single ~9 MB binary — no GUI, tray or
+WebKit. It exposes an <b>HTTP proxy (:11032)</b> and <b>SOCKS5 (:11031)</b> for your tools:</p>
+<pre><code>cargo build --release -p haiobypass-headless
+haiobypass-headless set-key     # paste your single access link
+haiobypass-headless start       # background daemon (loopback by default)
+haiobypass-headless status
+curl -x http://127.0.0.1:11032 https://gemini.google.com</code></pre>
+<ul>
+  <li>A systemd unit + example env file live in <code>deploy/</code>. Full CLI/LAN notes:
+      <code>docs/HEADLESS.md</code>.</li>
+  <li><b>Never bind 0.0.0.0</b> — the proxy has no authentication. Bind loopback or a specific gateway IP.</li>
+  <li><b>Panel-host pattern (production example):</b> two instances on the server run both
+      <code>haiobypass-headless</code> (bind <code>172.18.0.1</code>) and <code>haiobypass-headless-gw</code>
+      (bind <code>172.17.0.1</code>), because inside containers <code>host.docker.internal</code> resolves to the
+      docker0 gateway (172.17.0.1), not the compose-network gateway (172.18.1). With only one instance,
+      containers get <code>ECONNREFUSED</code> while host curl works. Compose services then carry
+      <code>HTTP_PROXY=http://host.docker.internal:11032</code> with a NO_PROXY list for internal names.
+      OpenCode model calls on that host go through this path.</li>
+  <li>Verify from a container exactly as the app would (a missing <code>User-Agent: opencode</code> makes
+      Cloudflare answer 403 — that is not an auth failure).</li>
+</ul>
+
+<h2 id="noghte">11 · Nogh­te server — trojan on tahrim.haiocloud.com</h2>
+<p>The gate is a <b>trojan-gfw 1.16.0 fork</b> (C++, local <code>noghte/</code> tree) running as systemd
+<code>trojan.service</code> on Ubuntu 24.04, listening on <code>0.0.0.0:443</code>. Clients speak TLS to it;
+valid trojan requests are proxied, everything else falls through to a camouflage web server
+(HTTP 521-style placeholder) — which is why probing <code>https://tahrim.haiocloud.com/</code> returns a
+web response instead of an error.</p>
+<h3>Fork additions vs upstream trojan</h3>
+<ul>
+  <li><b>Domain whitelist for CONNECT</b> — <code>/etc/trojan/domains.txt</code>, re-read live per connection (§12).</li>
+  <li><b>Thread pool</b> — N <code>io_context</code>s (N = hardware concurrency), sessions round-robin; one shared
+      thread-safe SSL context; each session bound to a single io_context.</li>
+  <li>SQL injection fixes (prepared statements in MySQL auth), log memory-leak fix, snprintf overflow fix.</li>
+  <li>Alpine 3.18 Docker base for the container build; production binary built for Ubuntu 24.04 glibc (below).</li>
+</ul>
+<h3>Key files (server repo)</h3>
+<table>
+  <tr><th>File</th><th>Role</th></tr>
+  <tr><td><code>src/core/service.cpp</code></td><td>Thread pool, SSL setup, accept loop</td></tr>
+  <tr><td><code>src/core/authenticator.cpp</code></td><td>MySQL password auth (prepared statements)</td></tr>
+  <tr><td><code>src/session/serversession.cpp</code></td><td>Trojan protocol + domain whitelist enforcement</td></tr>
+  <tr><td><code>src/proto/socks5address.cpp</code></td><td>SOCKS5 address parsing</td></tr>
+  <tr><td><code>src/core/log.cpp</code></td><td>Logging via static facet (no per-line fflush)</td></tr>
+  <tr><td><code>Dockerfile</code></td><td>Alpine 3.18 container build</td></tr>
+</table>
+<h3>Build (always ubuntu:22.04 for glibc/Boost ABI)</h3>
+<pre><code>docker run --rm -v "$PWD":/src:ro -v "$PWD/bin":/out ubuntu:22.04 bash -c "
+  apt-get update -qq &amp;&amp;
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq g++ cmake \
+    libboost-program-options-dev libboost-system-dev libssl-dev libmariadb-dev &amp;&amp;
+  cmake -B /tmp/build -S /src -DCMAKE_BUILD_TYPE=Release \
+    -DMYSQL_INCLUDE_DIR=/usr/include/mariadb -DMYSQL_LIBRARIES=mariadb &amp;&amp;
+  make -C /tmp/build -j$(nproc) &amp;&amp; strip -s /tmp/build/trojan &amp;&amp; cp /tmp/build/trojan /out/trojan"
+objdump -p bin/trojan | grep NEEDED   # must show libboost_program_options.so.1.74.0
+sha256sum bin/trojan</code></pre>
+<div class="callout bad"><b class="t">Build warning:</b> build on <code>ubuntu:22.04</code> only. A 24.04-based
+image links Boost 1.83, which is missing on the server → instant <code>error while loading shared
+libraries</code> crash loop.</div>
+<h3>Deploy / rollback</h3>
+<ol>
+  <li>Backup: <code>ssh root@tahrim.haiocloud.com "cp -a /usr/bin/trojan /usr/bin/trojan.bak.$(date +%Y%m%d_%H%M%S)"</code></li>
+  <li>Stop first (never overwrite a running binary), upload to <code>/tmp</code>, verify sha256, install -m 755.</li>
+  <li>Start and verify: <code>systemctl reset-failed trojan; systemctl start trojan</code>, then check
+      <code>is-active</code>, <code>MainPID/NRestarts</code>, and journal for <code>thread pool size: N</code> with no
+      <code>core-dump</code> / <code>error while loading</code> lines (healthy signs: active, NRestarts=0).</li>
+  <li>Rollback: stop, install the <code>.bak.&lt;timestamp&gt;</code>, reset-failed, restart.</li>
+</ol>
+<h3>Config notes (<code>/etc/trojan/config.json</code> — contains secrets, never dump)</h3>
+<ul>
+  <li><code>log_level: 2</code> in production (errors only; <code>1</code> = INFO shows auth/connections in journal).</li>
+  <li><code>remote_addr</code> must be a live HTTP site (camouflage target). <code>mysql.enabled: true</code> (needs
+      <code>libmariadb3</code> on the server).</li>
+  <li>Only the domain whitelist reloads live. <b>Any other config change needs
+      <code>systemctl restart trojan</code></b> (cert/key reload on signal is the sole exception) — and a
+      restart drops every connected user, so schedule it.</li>
+  <li><code>udp.allow</code> accepts <code>host:port</code>, port ranges (<code>*:7500-8000</code>) and comma lists.
+      <code>*</code> = public-IP destinations only; loopback is always denied. Production:
+      <code>["*:53","*:3478-3479","*:7500-8000","*:65010","*:65050"]</code> (DNS, STUN, CoD Mobile gameplay/lobby).</li>
+</ul>
+<h3>Network (IPv4 + IPv6)</h3>
+<ul>
+  <li>IPv4 <code>172.86.107.142/24</code> + <code>172.86.107.10/24</code> (egress src <code>.10</code> via <code>.1</code> metric 100);
+      IPv6 <code>2602:fa59:6:4a::1/48</code> via <code>2602:fa59:6::1</code>. IPv6 is required for AAAA-only hosts
+      (e.g. Cloudflare Turnstile) — without it trojan logs <code>Network is unreachable</code>.</li>
+  <li>Netplan is the single file <code>/etc/netplan/01-tahrim-eth0.yaml</code> (match MAC, set-name eth0).
+      <b>Never run <code>netplan apply</code> / <code>networkctl reload</code> / restart trojan casually</b> — it drops
+      ~1000 live tunnels. Safe path: apply with <code>ip addr</code>/<code>ip -6 route</code> first, edit netplan,
+      <code>netplan generate</code> only, verify with <code>networkctl status eth0</code> + established-socket count.</li>
+</ul>
+<h3>Companion services on the host</h3>
+<table>
+  <tr><th>Unit / container</th><th>Role</th></tr>
+  <tr><td><code>trojan-db-guard.service</code> → <code>/usr/local/bin/trojan-db-guard.sh</code></td><td>Watches docker events for <code>trojan-nodes-db-1</code> start and restarts trojan so it re-reads DB-backed users. <b>Debounced since 2026-12-25:</b> it records the container's <code>StartedAt</code> at startup, ignores events where <code>StartedAt</code> is unchanged (spurious/duplicate starts), and enforces a 600 s cooldown. The original inline version restarted trojan on <i>every</i> start event with no dedupe — that caused repeated mass disconnects (6 trojan stops on 2026-12-25). Unit backup: <code>.bak-20261225</code>.</td></tr>
+  <tr><td><code>trojan-nodes-db-1</code> (docker)</td><td>MySQL user store for trojan auth. Trojan's unit waits for <code>mysqladmin ping</code> (90×2 s) in ExecStartPre. Panel polls it with periodic <code>SELECT COUNT(*)</code> execs — those are exec events, not restarts.</td></tr>
+</table>
+<div class="callout warn"><b class="t">Server restarts = global disconnect.</b> Every trojan restart drops all
+established tunnels for all users at once. Symptom on clients: <i>simultaneous</i> ECONNRESET across unrelated
+apps/sessions (OpenCode MCP SSEs, browsers). Before debugging clients, check
+<code>journalctl --utc -u trojan --since "-2 hours"</code> for stop/start times and correlate.</div>
+
+<h2 id="whitelist">12 · Domain whitelist (routed domains)</h2>
+<ul>
+  <li><b>Master copy:</b> <code>tools.haiocloud.com/domains.txt</code> → synced to
+      <code>tahrim.haiocloud.com:/etc/trojan/domains.txt</code> and fetched hourly by the app. Both sides must
+      stay in sync; the server copy is authoritative for enforcement.</li>
+  <li><b>Always add via the guarded helper</b> (never hand-edit with raw SSH/sed):
+      <code>add_domain.sh &lt;domain-or-url&gt; [more…] [--probe]</code> — it normalizes, prepends/dedupes,
+      backs up, syncs both servers and verifies md5 + line counts. No trojan restart needed.</li>
+  <li><b>Policy (enforced, exit 7):</b> never add censorship-filtered domains (BBC, YouTube, Instagram,
+      Telegram, WhatsApp, X/Twitter, LinkedIn, TikTok, Facebook/Messenger, Snapchat, Signal, Reddit,
+      Discord, Pinterest, Threads). Narrow exception: Facebook <i>login</i> hosts only
+      (<code>www/m/graph.facebook.com</code>, <code>connect.facebook.net</code>, <code>static.xx.fbcdn.net</code>).
+      Never add Haio's own domains (<code>haio.ir</code>, <code>haiocloud.com</code>) — they are hosted in Iran and
+      must open direct. No <code>*.</code> wildcards, no comment lines; matching is suffix-based.</li>
+  <li><b>Verify (read-only):</b> compare md5 + line counts of both files, and spot-check line numbers.</li>
+</ul>
+
+<h2 id="release">13 · Build &amp; release engineering</h2>
+<ul>
+  <li><b>CI</b> (<code>.github/workflows/ci.yml</code>) runs on every push: frontend build → <code>cargo test --lib</code>
+      → bundles, publishing <b>artifacts only</b> (never a release). Note: the frontend must be built before
+      tests (<code>generate_context!</code> embeds <code>frontend/dist</code>).</li>
+  <li><b>Release</b> (<code>.github/workflows/release.yml</code>) triggers only on tags <code>v*</code>: builds
+      Linux + Win10/Win7 + macOS arm64/x64 (~19 assets) into a <b>draft</b> pre-release, then a publish job
+      verifies asset-name collisions, uploads the signed updater manifest <code>latest.json</code> and flips it
+      public. Tags containing <code>-</code> (e.g. <code>v3.4.0-9</code>) ship as <b>prereleases</b> — never “latest”,
+      never auto-update stable installs.</li>
+  <li><b>Version bump = 6 files:</b> <code>package.json</code>, <code>src-tauri/Cargo.toml</code>,
+      <code>src-tauri/tauri.conf.json</code>, <code>src-tauri/tauri.win7.conf.json</code>, <code>Cargo.lock</code>,
+      <code>docs/TUN-PLATFORMS.md</code>. Then <code>cargo test</code>, commit, push <code>HEAD:main</code>, annotated tag,
+      push tag, watch the run.</li>
+  <li>Known flake: the macOS <code>bundle_dmg.sh</code> step occasionally fails on the runner after a good
+      compile — rerun failed jobs (<code>gh run rerun &lt;id&gt; --failed</code>); succeeded matrix jobs are reused.</li>
+  <li>Before shipping any client dial change, probe the production gate with a real trojan request
+      (wire-format traps in §7) and expect a real HTTP response from the target — a camouflage-site
+      answer means the request was rejected.</li>
+  <li>Post-release: bilingual FA/EN announcement with download links; keep AV claims specific
+      (“tested against ESET”) rather than generic.</li>
+</ul>
+
+<h2 id="troubleshoot">14 · Troubleshooting</h2>
+<h3>“ECONNRESET: The socket connection was closed unexpectedly” (health warnings)</h3>
+<ol>
+  <li><b>Restart the other app once</b> (e.g. OpenCode) after reinstalling/upgrading HaioBypass — a
+      long-running process holds sockets bound to the <i>old</i> tunnel. This alone explains clusters at
+      the install moment.</li>
+  <li><b>Check the app log/journal:</b> repeating <code>Health check failed (state=ServerUnreachable,
+      http=true, tunnel=false)</code> = gate leg failing while local side is fine. No such lines =
+      the gate leg was healthy; look elsewhere (server restart, far server, or an in-flight burst).</li>
+  <li><b>Check the server first for simultaneous drops:</b> on tahrim,
+      <code>journalctl --utc -u trojan --since "-2 hours" | grep -E "stopped|started|Connection reset"</code>.
+      A trojan stop/start at the same minute = global drop; client-side tuning cannot fix that —
+      check <code>trojan-db-guard</code> behaviour instead.</li>
+  <li><b>Bursts / parallel sessions:</b> many new connections at once (parallel OpenCode sessions) used to
+      exhaust the short dial retry. Current build smooths dials (8 in flight) and retries for 30 s — if
+      resets persist, capture flags on both interfaces around the exact error minute:
+      <code>tcpdump -i wlp1s0 -nn 'host &lt;gate-ip&gt;' and '(tcp[tcpflags] &amp; (tcp-syn|tcp-rst|tcp-fin) != 0)'</code>
+      plus the TUN interface. SYN-stage RSTs from the gate = burst/refusal; RST clusters on established
+      flows at :00–:01 = pooled expiries or a restart; graceful FIN after ~60 s idle with no request =
+      far server.</li>
+  <li><b>MCP/SSE notices vs model calls:</b> simultaneous SSE transport errors across <i>all</i> MCP servers
+      point to a shared-leg event (tunnel switch, gate restart), not to one provider. A single
+      <code>Failed to drain Session</code> with “timed out waiting for response headers” points at the
+      provider path instead.</li>
+</ol>
+<h3>Other common items</h3>
+<table>
+  <tr><th>Symptom</th><th>Check</th></tr>
+  <tr><td>Site works without HaioBypass but not with it</td><td>Is the domain allowlisted by mistake, or is the gate leg down (health log)? Non-allowlisted = direct, so a breakage implies the tunnel leg or a route/DNS issue — check <code>state.json</code> (enabled/mode) and that <code>haio0</code> exists while enabled.</td></tr>
+  <tr><td>“Could not block QUIC (UDP 443) … root privileges required” at startup</td><td>Known noise: the GUI tries to add an iptables QUIC-block rule without root. QUIC is simply not blocked; TCP fallback still works. Not a connectivity fault.</td></tr>
+  <tr><td>Port already in use</td><td>Self-healing picker chooses the next free port; check diagnostics for the bound ports. One instance only.</td></tr>
+  <tr><td>Win7 tray/update weirdness</td><td>Win7 build has auto-update disabled by design; tray on GNOME needs the AppIndicator/Tray Icons extension.</td></tr>
+  <tr><td>Server-side auth rejects (<code>possibly incorrect password</code> bursts)</td><td>Usually a restart window or a stale client password after rotation. Re-sign-in after password rotation; the app re-applies the active account.</td></tr>
+  <tr><td>IPv6-only sites fail in Tunnel mode</td><td>Expected gap: TUN captures IPv4 only; AAAA traffic bypasses. Proper fix is on the roadmap; workaround is Proxy mode / app-level proxy.</td></tr>
+</table>
+
+<h2 id="cheatsheet">15 · Command cheat sheet</h2>
+<pre><code># Client (Linux desktop)
+dpkg-query -W -f='${Version} ${Status}\n' haio-bypass        # installed version (3.4.0-9 at writing)
+ip addr show haio0; ip route get 1.1.1.1                     # TUN up? default via haio0?
+ss -ltnp | grep -E '1103[0-9]'                               # local proxy listeners
+journalctl --user -u '*' -n 200 --no-pager | grep -i haio    # health failures (or app log)
+curl -x http://127.0.0.1:&lt;httpPort&gt; -s -o /dev/null -w '%{http_code}\n' https://models.opencode.ai/
+
+# Server (tahrim) — SSH root@tahrim.haiocloud.com
+systemctl is-active trojan trojan-db-guard
+systemctl show trojan -p MainPID,NRestarts,ActiveEnterTimestamp
+ss -s                                                        # sockets (estab/timewait)
+journalctl --utc -u trojan --since "-2 hours" --no-pager | grep -E 'stopped|started|Connection reset|incorrect password'
+md5sum /etc/trojan/domains.txt; wc -l /etc/trojan/domains.txt
+
+# Desktop build / test (repo)
+npm run build
+cargo test --workspace --lib
+cargo check -p haio-bypass --lib --target x86_64-pc-windows-gnu</code></pre>
+
+<h2 id="security">16 · Security notes</h2>
+<ul>
+  <li>The access-link password lives in <code>~/.haiobypass/state.json</code> and the gate's MySQL user table.
+      Never paste it into tickets, chats, screenshots or logs; diagnostics output excludes it by design.</li>
+  <li>Local proxies have <b>no authentication</b> — bind loopback (desktop) or a specific gateway IP
+      (headless), never 0.0.0.0.</li>
+  <li>Only the <code>--tun-helper</code> is elevated, and only while Tunnel mode is on. It listens on a private
+      Unix socket (Linux) / loopback TCP with a random per-launch token (Windows), verifies the control
+      channel, and restores all system state on exit.</li>
+  <li>Server config (<code>/etc/trojan/config.json</code>), DB credentials and panel exec command lines are
+      secret — redact them from any shared log excerpt.</li>
+  <li>Client layout is AV-conscious by design: the tunnel client is in-process, no dropped helper binaries,
+      no drivers. Transparency notes: <code>TRANSPARENCY.md</code>; signing status: <code>SIGNPATH.md</code>.</li>
+</ul>
+
+<footer>
+  HaioBypass handbook · client v3.4.0-9 beta · server: tahrim.haiocloud.com (trojan-gfw fork) ·
+  Generated 2026-12-25. Companion docs: README.md, CHANGELOG.md, docs/TUN-PLATFORMS.md,
+  docs/HEADLESS.md, docs/PLATFORMS.md, TRANSPARENCY.md.
+</footer>
+</main>
+</div>
+</body>
+</html>
