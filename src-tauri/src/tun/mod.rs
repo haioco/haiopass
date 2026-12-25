@@ -1297,7 +1297,12 @@ impl TunService {
         #[cfg(target_os = "macos")]
         {
             let mut tun_config = tun::Configuration::default();
-            tun_config.tun_name(routes::TUN_NAME).mtu(1500);
+            // Do NOT set tun_name here. macOS utun devices are kernel-assigned
+            // (utunN). tun 0.8 parses the numeric suffix; passing "utun" with no
+            // number fails with "cannot parse integer from empty string". Leaving
+            // it unset makes the crate request a free unit from the kernel, and we
+            // read the real name back below.
+            tun_config.mtu(1500);
             tun_config.platform_config(|p| {
                 // utun always carries the 4-byte address-family header; the
                 // tun crate's posix reader/writer strips and prepends it, so
@@ -1306,10 +1311,20 @@ impl TunService {
                 p.enable_routing(false);
             });
             let device = tun::create_as_async(&tun_config).map_err(|e| {
-                format!(
-                    "cannot create utun device ({}) — tunnel mode needs administrator privileges",
-                    e
-                )
+                let msg = e.to_string();
+                let lower = msg.to_lowercase();
+                if lower.contains("permission denied")
+                    || lower.contains("operation not permitted")
+                    || lower.contains("not permitted")
+                    || lower.contains("eacces")
+                    || lower.contains("eperm")
+                {
+                    format!(
+                        "cannot create utun device ({msg}) — tunnel mode needs administrator privileges"
+                    )
+                } else {
+                    format!("cannot create utun device ({msg})")
+                }
             })?;
             let tun_name = {
                 use tun::AbstractDevice;
