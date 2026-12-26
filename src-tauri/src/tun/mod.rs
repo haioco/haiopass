@@ -469,6 +469,22 @@ fn throttled_debug(msg: std::fmt::Arguments<'_>) {
     }
 }
 
+fn throttled_warn(msg: std::fmt::Arguments<'_>) {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 1000
+        && LAST_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!("{msg}");
+    }
+}
+
 async fn current_gate_config(gate: &SharedGateConfig) -> Result<crate::config::GateConfig, String> {
     gate.read()
         .await
@@ -767,10 +783,12 @@ async fn handle_dns_query(query: &[u8], peer_ip: IpAddr, ctx: &Ctx) -> Option<Ve
         match q.qtype {
             dns::QTYPE_A => {
                 let fake = ctx.pool.alloc(&q.qname);
+                tracing::debug!("TUN DNS {} A -> fake {} (client {})", q.qname, fake, peer_ip);
                 return Some(dns::build_a_response(query, &q, &[fake]));
             }
             dns::QTYPE_AAAA => {
                 // IPv4-only TUN: empty NOERROR forces the v4 fallback.
+                tracing::debug!("TUN DNS {} AAAA -> empty (client {})", q.qname, peer_ip);
                 return Some(dns::build_empty_response(query, &q));
             }
             _ => {}
@@ -780,19 +798,45 @@ async fn handle_dns_query(query: &[u8], peer_ip: IpAddr, ctx: &Ctx) -> Option<Ve
     let upstream = upstream_for(peer_ip, ctx.upstream_dns);
     let sock = marked_udp_socket(SocketAddr::new(IpAddr::V4(upstream), 53)).ok()?;
     let sock = tokio::net::UdpSocket::from_std(sock).ok()?;
-    if sock.send(query).await.is_err() {
+    if let Err(e) = sock.send(query).await {
+        throttled_warn(format_args!(
+            "TUN DNS {} -> upstream {}: send failed: {}",
+            q.qname, upstream, e
+        ));
         return Some(dns::build_servfail(query, &q));
     }
     let mut buf = vec![0u8; UDP_BUF];
     match tokio::time::timeout(DNS_TIMEOUT, sock.recv(&mut buf)).await {
         Ok(Ok(n)) => {
             let resp = buf[..n].to_vec();
-            for ip in dns::parse_a_records(&resp) {
-                ctx.pool.learn_real(&q.qname, ip);
+            let ips = dns::parse_a_records(&resp);
+            for ip in &ips {
+                ctx.pool.learn_real(&q.qname, *ip);
             }
+            tracing::debug!(
+                "TUN DNS {} type {} -> upstream {} answered ({} bytes, A {:?})",
+                q.qname,
+                q.qtype,
+                upstream,
+                n,
+                ips
+            );
             Some(resp)
         }
-        _ => Some(dns::build_servfail(query, &q)),
+        Ok(Err(e)) => {
+            throttled_warn(format_args!(
+                "TUN DNS {} -> upstream {}: recv failed: {}",
+                q.qname, upstream, e
+            ));
+            Some(dns::build_servfail(query, &q))
+        }
+        Err(_) => {
+            throttled_warn(format_args!(
+                "TUN DNS {} -> upstream {}: timed out after {:?}",
+                q.qname, upstream, DNS_TIMEOUT
+            ));
+            Some(dns::build_servfail(query, &q))
+        }
     }
 }
 
@@ -875,6 +919,167 @@ async fn idle_watch(activity: &tokio::sync::Notify, idle: Duration) {
     }
 }
 
+/// Result of inspecting the first bytes of a TCP flow.
+enum ClientHelloProbe {
+    NeedMore,
+    NotTls,
+    Complete(Option<String>),
+}
+
+fn be16_at(buf: &[u8], at: usize) -> Option<usize> {
+    Some(u16::from_be_bytes([*buf.get(at)?, *buf.get(at + 1)?]) as usize)
+}
+
+fn parse_sni_extension(data: &[u8]) -> Option<String> {
+    let list_len = be16_at(data, 0)?;
+    let end = (2 + list_len).min(data.len());
+    let mut pos = 2usize;
+    while pos + 3 <= end {
+        let name_type = data[pos];
+        let name_len = be16_at(data, pos + 1)?;
+        let name_start = pos + 3;
+        let name_end = name_start.checked_add(name_len)?;
+        if name_end > end {
+            return None;
+        }
+        if name_type == 0 {
+            let name = std::str::from_utf8(&data[name_start..name_end]).ok()?;
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+        pos = name_end;
+    }
+    None
+}
+
+fn parse_client_hello_sni(handshake: &[u8]) -> Option<String> {
+    // handshake starts at the handshake type byte (0x01)
+    if handshake.first().copied() != Some(0x01) || handshake.len() < 4 {
+        return None;
+    }
+    let body_len =
+        ((handshake[1] as usize) << 16) | ((handshake[2] as usize) << 8) | handshake[3] as usize;
+    let body = handshake.get(4..4 + body_len)?;
+    let mut pos = 0usize;
+    // legacy_version (2) + random (32)
+    pos = pos.checked_add(34)?;
+    if pos > body.len() {
+        return None;
+    }
+    // session_id
+    let sid_len = *body.get(pos)? as usize;
+    pos = pos.checked_add(1 + sid_len)?;
+    if pos > body.len() {
+        return None;
+    }
+    // cipher_suites
+    let cs_len = be16_at(body, pos)?;
+    pos = pos.checked_add(2 + cs_len)?;
+    if pos > body.len() {
+        return None;
+    }
+    // compression_methods
+    let comp_len = *body.get(pos)? as usize;
+    pos = pos.checked_add(1 + comp_len)?;
+    if pos > body.len() {
+        return None;
+    }
+    if pos == body.len() {
+        return None; // no extensions
+    }
+    let ext_len = be16_at(body, pos)?;
+    pos += 2;
+    let end = (pos + ext_len).min(body.len());
+    while pos + 4 <= end {
+        let ext_type = be16_at(body, pos)?;
+        let ext_size = be16_at(body, pos + 2)?;
+        let data_start = pos + 4;
+        let data_end = data_start.checked_add(ext_size)?;
+        if data_end > end {
+            return None;
+        }
+        if ext_type == 0x0000 {
+            return parse_sni_extension(&body[data_start..data_end]);
+        }
+        pos = data_end;
+    }
+    None
+}
+
+fn probe_client_hello(buf: &[u8]) -> ClientHelloProbe {
+    if buf.is_empty() {
+        return ClientHelloProbe::NeedMore;
+    }
+    // TLS handshake record (content type 22).
+    if buf[0] != 0x16 {
+        return ClientHelloProbe::NotTls;
+    }
+    if buf.len() < 5 {
+        return ClientHelloProbe::NeedMore;
+    }
+    if buf[1] != 3 {
+        return ClientHelloProbe::NotTls;
+    }
+    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if record_len == 0 || record_len > 16384 {
+        return ClientHelloProbe::NotTls;
+    }
+    if buf.len() < 5 + record_len {
+        return ClientHelloProbe::NeedMore;
+    }
+    let record = &buf[5..5 + record_len];
+    if record.first().copied() != Some(0x01) {
+        return ClientHelloProbe::NotTls;
+    }
+    ClientHelloProbe::Complete(parse_client_hello_sni(record))
+}
+
+/// Read enough of the first bytes of a flow to recognise a TLS ClientHello
+/// and extract its SNI. Returns the consumed prefix so it can be replayed to
+/// whichever upstream we dial. Bounded so non-TLS / stalled flows are never
+/// held up for long.
+async fn read_initial_for_sni(
+    stream: &mut ipstack::IpStackTcpStream,
+    wait: Duration,
+) -> (Vec<u8>, Option<String>) {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match probe_client_hello(&buf) {
+            ClientHelloProbe::NeedMore => {}
+            ClientHelloProbe::NotTls => return (buf, None),
+            ClientHelloProbe::Complete(sni) => return (buf, sni),
+        }
+        if buf.len() >= 5 + 16384 {
+            return (buf, None);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return (buf, None);
+        }
+        match tokio::time::timeout(remaining, stream.read(&mut tmp)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return (buf, None),
+            Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+}
+
+async fn relay_direct_prefixed(
+    mut stream: ipstack::IpStackTcpStream,
+    addr: SocketAddr,
+    prefix: &[u8],
+) -> std::io::Result<()> {
+    let mut remote = marked_tcp_connect(addr).await?;
+    if !prefix.is_empty() {
+        remote.write_all(prefix).await?;
+        crate::traffic::add_sent(prefix.len() as u64);
+    }
+    relay_tcp(&mut stream, remote).await
+}
+
 async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
     let peer = stream.peer_addr();
     let port = peer.port();
@@ -882,28 +1087,90 @@ async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
         tracing::debug!("TUN TCP {}: fake IP expired, dropping", peer);
         return;
     };
+    tracing::debug!("TUN TCP {} -> {:?}", peer, dest);
     let result = match dest {
         Dest::Tunnel(host) => match dial_gate_retry(&ctx, &host, port).await {
-            Ok(remote) => relay_tcp(&mut stream, remote).await,
+            Ok(remote) => {
+                tracing::debug!("TUN TCP {} -> gate {}:{} connected", peer, host, port);
+                relay_tcp(&mut stream, remote).await
+            }
             Err(e) => {
                 throttled_debug(format_args!("TUN TCP {} -> gate {}:{}: {}", peer, host, port, e));
                 return;
             }
         },
-        Dest::DirectAddr(addr) => match marked_tcp_connect(addr).await {
-            Ok(remote) => relay_tcp(&mut stream, remote).await,
-            Err(e) => {
-                tracing::debug!("TUN TCP {} -> direct {}: {}", peer, addr, e);
-                return;
+        Dest::DirectAddr(addr) => {
+            // A real-IP flow may still belong to an allowlisted hostname when
+            // the app used cached DNS / DoH instead of our fake-IP resolver
+            // (macOS mDNSResponder and app-level caches are common sources).
+            // For HTTPS, peek at the ClientHello SNI before choosing a path so
+            // allowlisted sites never get dialed directly by mistake.
+            let (prefix, sni) = if port == 443 {
+                let (prefix, sni) =
+                    read_initial_for_sni(&mut stream, Duration::from_millis(1500)).await;
+                if let Some(host) = &sni {
+                    tracing::debug!(
+                        "TUN TCP {} -> {}:443 TLS SNI {} (allowlisted={})",
+                        peer,
+                        addr,
+                        host,
+                        ctx.router.should_proxy(host)
+                    );
+                }
+                (prefix, sni)
+            } else {
+                (Vec::new(), None)
+            };
+            if let Some(host) = sni {
+                if ctx.router.should_proxy(&host) {
+                    match dial_gate_retry(&ctx, &host, port).await {
+                        Ok(mut remote) => {
+                            let write_res = if prefix.is_empty() {
+                                Ok(())
+                            } else {
+                                remote.write_all(&prefix).await.map(|_| {
+                                    crate::traffic::add_sent(prefix.len() as u64);
+                                })
+                            };
+                            match write_res {
+                                Ok(()) => relay_tcp(&mut stream, remote).await,
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Err(e) => {
+                            throttled_debug(format_args!(
+                                "TUN TCP {} -> gate {}:{} (SNI): {}",
+                                peer, host, port, e
+                            ));
+                            return;
+                        }
+                    }
+                } else {
+                    match relay_direct_prefixed(stream, addr, &prefix).await {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            tracing::debug!("TUN TCP {} -> direct {} ({}): {}", peer, addr, host, e);
+                            return;
+                        }
+                    }
+                }
+            } else {
+                match relay_direct_prefixed(stream, addr, &prefix).await {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        tracing::debug!("TUN TCP {} -> direct {}: {}", peer, addr, e);
+                        return;
+                    }
+                }
             }
-        },
+        }
         Dest::DirectDomain(host) => {
             let Some(addr) = resolve_real_ipv4(&host, port, &ctx).await else {
                 tracing::debug!("TUN TCP {} -> {}: resolution failed", peer, host);
                 return;
             };
-            match marked_tcp_connect(addr).await {
-                Ok(remote) => relay_tcp(&mut stream, remote).await,
+            match relay_direct_prefixed(stream, addr, &[]).await {
+                Ok(()) => Ok(()),
                 Err(e) => {
                     tracing::debug!("TUN TCP {} -> direct {} ({}): {}", peer, addr, host, e);
                     return;
@@ -1274,10 +1541,11 @@ impl TunService {
             let saved = routes::apply(routes::TUN_NAME, gate_ip)?;
             let gate_route = GateRoute::new(saved, gate_server_hint.clone());
             tracing::info!(
-                "TUN mode up: {} ({}/30), gate exception {:?}",
+                "TUN mode up: {} ({}/30), gate exception {:?}, upstream DNS {:?}",
                 routes::TUN_NAME,
                 routes::TUN_ADDR,
-                gate_ip
+                gate_ip,
+                upstream_dns
             );
             let ctx = Ctx {
                 router,
@@ -1338,12 +1606,14 @@ impl TunService {
                     .map_err(|e| format!("cannot read utun interface name: {e}"))?
             };
             let saved = routes::apply(&tun_name, gate_ip)?;
+            tracing::info!("TUN route snapshot: {}", routes::route_snapshot(&saved));
             let gate_route = GateRoute::new(saved, gate_server_hint.clone());
             tracing::info!(
-                "TUN mode up: {} ({}/30), gate exception {:?}",
+                "TUN mode up: {} ({}/30), gate exception {:?}, upstream DNS {:?}",
                 tun_name,
                 routes::TUN_ADDR,
-                gate_ip
+                gate_ip,
+                upstream_dns
             );
             let ctx = Ctx {
                 router,
@@ -1385,10 +1655,11 @@ impl TunService {
             let saved = routes::apply(routes::TUN_NAME, gate_ip)?;
             let gate_route = GateRoute::new(saved, gate_server_hint.clone());
             tracing::info!(
-                "TUN mode up: {} ({}/30), gate exception {:?}",
+                "TUN mode up: {} ({}/30), gate exception {:?}, upstream DNS {:?}",
                 routes::TUN_NAME,
                 routes::TUN_ADDR,
-                gate_ip
+                gate_ip,
+                upstream_dns
             );
             let ctx = Ctx {
                 router,
@@ -1580,6 +1851,61 @@ mod tests {
 
         assert!(result.is_ok(), "third attempt should succeed");
         assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    }
+
+    fn client_hello_record(host: &str) -> Vec<u8> {
+        let mut ext_payload = Vec::new();
+        let name_len = host.len();
+        let list_len = (1 + 2 + name_len) as u16;
+        ext_payload.extend_from_slice(&list_len.to_be_bytes());
+        ext_payload.push(0); // host_name
+        ext_payload.extend_from_slice(&(name_len as u16).to_be_bytes());
+        ext_payload.extend_from_slice(host.as_bytes());
+
+        let mut extensions = Vec::new();
+        extensions.extend_from_slice(&0u16.to_be_bytes()); // server_name
+        extensions.extend_from_slice(&(ext_payload.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&ext_payload);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // legacy_version
+        body.extend_from_slice(&[0u8; 32]); // random
+        body.push(0); // session_id len
+        body.extend_from_slice(&2u16.to_be_bytes()); // cipher_suites len
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1); // compression_methods len
+        body.push(0);
+        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        body.extend_from_slice(&extensions);
+
+        let mut handshake = Vec::new();
+        handshake.push(0x01); // ClientHello
+        let len = body.len();
+        handshake.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        handshake.extend_from_slice(&body);
+
+        let mut record = Vec::new();
+        record.extend_from_slice(&[0x16, 0x03, 0x01]);
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    #[test]
+    fn parses_tls_client_hello_sni() {
+        let record = client_hello_record("API.OpenAI.com");
+        match probe_client_hello(&record) {
+            ClientHelloProbe::Complete(sni) => assert_eq!(sni.as_deref(), Some("api.openai.com")),
+            _ => panic!("expected complete ClientHello probe"),
+        }
+        assert!(matches!(
+            probe_client_hello(&record[..6]),
+            ClientHelloProbe::NeedMore
+        ));
+        assert!(matches!(
+            probe_client_hello(b"GET / HTTP/1.1\r\n"),
+            ClientHelloProbe::NotTls
+        ));
     }
 
     #[test]

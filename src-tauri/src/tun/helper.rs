@@ -32,6 +32,10 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum HelperRequest {
     Start {
+        /// Correlation id echoed back in the response event. It lets the GUI
+        /// ignore a late response from a request that already timed out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
         gate: Option<GateConfig>,
         #[serde(default)]
         server_hint: Option<String>,
@@ -48,8 +52,23 @@ pub enum HelperRequest {
         #[serde(default)]
         gate: Option<GateConfig>,
     },
-    Stop,
-    Shutdown,
+    Stop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
+    Shutdown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
+}
+
+impl HelperRequest {
+    pub fn id(&self) -> Option<u64> {
+        match self {
+            Self::Start { id, .. } | Self::Stop { id } | Self::Shutdown { id } => *id,
+            Self::Update { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,8 +81,14 @@ pub enum HelperEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
     },
-    Started,
-    Stopped,
+    Started {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
+    Stopped {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
     /// Periodic traffic totals from this (privileged) process, which owns
     /// the TUN engine: the GUI process cannot read these atomics itself.
     Traffic {
@@ -76,6 +101,8 @@ pub enum HelperEvent {
     },
     Error {
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
     },
 }
 
@@ -178,9 +205,20 @@ async fn run_helper(socket_path: String, token: Option<String>) -> i32 {
                     "haio_bypass_lib::tun=debug"
                         .parse()
                         .unwrap_or_else(|_| "debug".parse().unwrap()),
+                )
+                .add_directive(
+                    "haio_bypass_lib::gate=debug"
+                        .parse()
+                        .unwrap_or_else(|_| "debug".parse().unwrap()),
                 ),
         )
         .try_init();
+
+    tracing::info!(
+        "tun-helper: starting version {} pid {}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    );
 
     // Recover from a previous helper crash before touching the network.
     if let Err(e) = super::cleanup_stale_routes() {
@@ -266,6 +304,7 @@ where
                             &mut writer,
                             &HelperEvent::Error {
                                 message: format!("invalid helper request: {e}"),
+                                id: None,
                             },
                         )
                         .await;
@@ -274,6 +313,7 @@ where
                 };
                 match request {
                     HelperRequest::Start {
+                        id,
                         gate,
                         server_hint,
                         domains,
@@ -297,13 +337,18 @@ where
                                 service = Some(svc);
                                 router = Some(dom_router);
                                 shared_gate = Some(shared);
-                                if !send_event(&mut writer, &HelperEvent::Started).await {
+                                if !send_event(&mut writer, &HelperEvent::Started { id }).await {
                                     break;
                                 }
                             }
                             Err(e) => {
                                 tracing::error!("tun-helper: failed to start TUN: {e}");
-                                if !send_event(&mut writer, &HelperEvent::Error { message: e }).await {
+                                if !send_event(
+                                    &mut writer,
+                                    &HelperEvent::Error { message: e, id },
+                                )
+                                .await
+                                {
                                     break;
                                 }
                             }
@@ -324,7 +369,7 @@ where
                             *shared.write().await = Some(g);
                         }
                     }
-                    HelperRequest::Stop => {
+                    HelperRequest::Stop { id } => {
                         if let Some(mut svc) = service.take() {
                             if let Err(e) = svc.stop().await {
                                 tracing::warn!("tun-helper: stop tunnel: {e}");
@@ -333,19 +378,17 @@ where
                         router = None;
                         shared_gate = None;
                         tracing::info!("tun-helper: TUN mode stopped");
-                        if !send_event(&mut writer, &HelperEvent::Stopped).await {
+                        if !send_event(&mut writer, &HelperEvent::Stopped { id }).await {
                             break;
                         }
                     }
-                    HelperRequest::Shutdown => {
+                    HelperRequest::Shutdown { id } => {
                         if let Some(mut svc) = service.take() {
                             if let Err(e) = svc.stop().await {
                                 tracing::warn!("tun-helper: stop tunnel: {e}");
                             }
                         }
-                        
-                        
-                        let _ = send_event(&mut writer, &HelperEvent::Stopped).await;
+                        let _ = send_event(&mut writer, &HelperEvent::Stopped { id }).await;
                         break;
                     }
                 }

@@ -56,6 +56,14 @@ mod imp {
     struct Inner {
         conn: Option<Conn>,
         socket_path: Option<PathBuf>,
+        next_id: u64,
+    }
+
+    impl Inner {
+        fn next_request_id(&mut self) -> u64 {
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            self.next_id
+        }
     }
 
     impl Drop for Inner {
@@ -115,6 +123,7 @@ mod imp {
                 inner: tokio::sync::Mutex::new(Inner {
                     conn: None,
                     socket_path: None,
+                    next_id: 0,
                 }),
                 status: Arc::new(Mutex::new(TunStatus::default())),
             }
@@ -203,12 +212,17 @@ mod imp {
                 fn sh_quote(s: &str) -> String {
                     format!("'{}'", s.replace('\'', "'\"'\"'"))
                 }
+                // `do shell script` captures the command's stdout/stderr into
+                // its result/error instead of passing our stderr fd through,
+                // so helper logs would otherwise never reach tun-helper.log.
+                let log_path = config_dir.join("tun-helper.log");
                 let shell = format!(
-                    "{} {} {} {}",
+                    "{} {} {} {} >>{} 2>&1",
                     sh_quote(&exe.to_string_lossy()),
                     super::super::HELPER_ARG,
                     sh_quote(&sock_str),
-                    sh_quote(&config_dir_str)
+                    sh_quote(&config_dir_str),
+                    sh_quote(&log_path.to_string_lossy())
                 );
                 let esc = shell.replace('\\', "\\\\").replace('"', "\\\"");
                 let mut c = Command::new("osascript");
@@ -379,6 +393,7 @@ mod imp {
                 });
                 return Err(msg);
             }
+            let req_id = req.id();
             let deadline = tokio::time::Instant::now() + timeout;
             loop {
                 let next = {
@@ -393,7 +408,25 @@ mod imp {
                 };
                 match next {
                     Ok(Incoming::Event(HelperEvent::Hello { .. })) => continue,
-                    Ok(Incoming::Event(ev)) => return Ok(ev),
+                    Ok(Incoming::Event(ev)) => {
+                        let matches = match &ev {
+                            HelperEvent::Started { id } | HelperEvent::Stopped { id } => {
+                                req_id.is_some() && *id == req_id
+                            }
+                            HelperEvent::Error { id, .. } => id.is_none() || *id == req_id,
+                            _ => false,
+                        };
+                        if matches {
+                            return Ok(ev);
+                        }
+                        // A response to an earlier request that timed out can
+                        // still arrive (the helper handles requests serially).
+                        // Never let it satisfy the current request.
+                        tracing::debug!(
+                            "tun-helper: ignoring late/unrelated event {ev:?} (waiting for request {req_id:?})"
+                        );
+                        continue;
+                    }
                     Ok(Incoming::Closed(reason)) => {
                         inner.conn = None;
                         self.set_status(|st| {
@@ -424,7 +457,9 @@ mod imp {
         pub async fn start(&self, params: TunStartParams) -> Result<(), String> {
             let mut inner = self.inner.lock().await;
             self.ensure_helper_locked(&mut inner, false).await?;
+            let id = inner.next_request_id();
             let req = HelperRequest::Start {
+                id: Some(id),
                 gate: params.gate,
                 server_hint: params.server_hint,
                 domains: params.domains,
@@ -435,14 +470,14 @@ mod imp {
                 .request_locked(&mut inner, &req, Duration::from_secs(30))
                 .await?
             {
-                HelperEvent::Started => {
+                HelperEvent::Started { .. } => {
                     self.set_status(|st| {
                         st.active = true;
                         st.last_error = None;
                     });
                     Ok(())
                 }
-                HelperEvent::Error { message } => {
+                HelperEvent::Error { message, .. } => {
                     self.set_status(|st| {
                         st.active = false;
                         st.last_error = Some(message.clone());
@@ -461,17 +496,19 @@ mod imp {
                 self.set_status(|st| st.active = false);
                 return Ok(());
             }
+            let id = inner.next_request_id();
+            let req = HelperRequest::Stop { id: Some(id) };
             let result = self
-                .request_locked(&mut inner, &HelperRequest::Stop, Duration::from_secs(20))
+                .request_locked(&mut inner, &req, Duration::from_secs(20))
                 .await;
             self.set_status(|st| st.active = false);
             match result {
-                Ok(HelperEvent::Stopped) => Ok(()),
-                Ok(HelperEvent::Error { message }) => {
+                Ok(HelperEvent::Stopped { .. }) => Ok(()),
+                Ok(HelperEvent::Error { message, .. }) => {
                     self.set_status(|st| st.last_error = Some(message.clone()));
                     Err(message)
                 }
-                Ok(_) => Ok(()),
+                Ok(other) => Err(format!("unexpected helper response: {other:?}")),
                 Err(e) => Err(e),
             }
         }
@@ -516,12 +553,10 @@ mod imp {
         pub async fn shutdown(&self) {
             let mut inner = self.inner.lock().await;
             if inner.conn.is_some() {
+                let id = inner.next_request_id();
+                let req = HelperRequest::Shutdown { id: Some(id) };
                 let _ = self
-                    .request_locked(
-                        &mut inner,
-                        &HelperRequest::Shutdown,
-                        Duration::from_secs(10),
-                    )
+                    .request_locked(&mut inner, &req, Duration::from_secs(10))
                     .await;
             }
             inner.conn = None;
@@ -565,6 +600,14 @@ mod imp {
 
     struct Inner {
         conn: Option<Conn>,
+        next_id: u64,
+    }
+
+    impl Inner {
+        fn next_request_id(&mut self) -> u64 {
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            self.next_id
+        }
     }
 
     pub struct TunController {
@@ -603,7 +646,10 @@ mod imp {
     impl TunController {
         pub fn new() -> Self {
             Self {
-                inner: tokio::sync::Mutex::new(Inner { conn: None }),
+                inner: tokio::sync::Mutex::new(Inner {
+                    conn: None,
+                    next_id: 0,
+                }),
                 status: Arc::new(Mutex::new(TunStatus::default())),
             }
         }
@@ -841,6 +887,7 @@ mod imp {
                 });
                 return Err(msg);
             }
+            let req_id = req.id();
             let deadline = tokio::time::Instant::now() + timeout;
             loop {
                 let next = {
@@ -855,7 +902,25 @@ mod imp {
                 };
                 match next {
                     Ok(Incoming::Event(HelperEvent::Hello { .. })) => continue,
-                    Ok(Incoming::Event(ev)) => return Ok(ev),
+                    Ok(Incoming::Event(ev)) => {
+                        let matches = match &ev {
+                            HelperEvent::Started { id } | HelperEvent::Stopped { id } => {
+                                req_id.is_some() && *id == req_id
+                            }
+                            HelperEvent::Error { id, .. } => id.is_none() || *id == req_id,
+                            _ => false,
+                        };
+                        if matches {
+                            return Ok(ev);
+                        }
+                        // A response to an earlier request that timed out can
+                        // still arrive (the helper handles requests serially).
+                        // Never let it satisfy the current request.
+                        tracing::debug!(
+                            "tun-helper: ignoring late/unrelated event {ev:?} (waiting for request {req_id:?})"
+                        );
+                        continue;
+                    }
                     Ok(Incoming::Closed(reason)) => {
                         inner.conn = None;
                         self.set_status(|st| {
@@ -883,7 +948,9 @@ mod imp {
         pub async fn start(&self, params: TunStartParams) -> Result<(), String> {
             let mut inner = self.inner.lock().await;
             self.ensure_helper_locked(&mut inner, false).await?;
+            let id = inner.next_request_id();
             let req = HelperRequest::Start {
+                id: Some(id),
                 gate: params.gate,
                 server_hint: params.server_hint,
                 domains: params.domains,
@@ -894,14 +961,14 @@ mod imp {
                 .request_locked(&mut inner, &req, Duration::from_secs(30))
                 .await?
             {
-                HelperEvent::Started => {
+                HelperEvent::Started { .. } => {
                     self.set_status(|st| {
                         st.active = true;
                         st.last_error = None;
                     });
                     Ok(())
                 }
-                HelperEvent::Error { message } => {
+                HelperEvent::Error { message, .. } => {
                     self.set_status(|st| {
                         st.active = false;
                         st.last_error = Some(message.clone());
@@ -918,17 +985,19 @@ mod imp {
                 self.set_status(|st| st.active = false);
                 return Ok(());
             }
+            let id = inner.next_request_id();
+            let req = HelperRequest::Stop { id: Some(id) };
             let result = self
-                .request_locked(&mut inner, &HelperRequest::Stop, Duration::from_secs(20))
+                .request_locked(&mut inner, &req, Duration::from_secs(20))
                 .await;
             self.set_status(|st| st.active = false);
             match result {
-                Ok(HelperEvent::Stopped) => Ok(()),
-                Ok(HelperEvent::Error { message }) => {
+                Ok(HelperEvent::Stopped { .. }) => Ok(()),
+                Ok(HelperEvent::Error { message, .. }) => {
                     self.set_status(|st| st.last_error = Some(message.clone()));
                     Err(message)
                 }
-                Ok(_) => Ok(()),
+                Ok(other) => Err(format!("unexpected helper response: {other:?}")),
                 Err(e) => Err(e),
             }
         }
@@ -970,12 +1039,10 @@ mod imp {
         pub async fn shutdown(&self) {
             let mut inner = self.inner.lock().await;
             if inner.conn.is_some() {
+                let id = inner.next_request_id();
+                let req = HelperRequest::Shutdown { id: Some(id) };
                 let _ = self
-                    .request_locked(
-                        &mut inner,
-                        &HelperRequest::Shutdown,
-                        Duration::from_secs(10),
-                    )
+                    .request_locked(&mut inner, &req, Duration::from_secs(10))
                     .await;
             }
             inner.conn = None;
