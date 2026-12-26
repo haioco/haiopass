@@ -219,6 +219,7 @@ async fn run_helper(socket_path: String, token: Option<String>) -> i32 {
         env!("CARGO_PKG_VERSION"),
         std::process::id()
     );
+    tracing::debug!("tun-helper: debug logging enabled for tun/gate");
 
     // Recover from a previous helper crash before touching the network.
     if let Err(e) = super::cleanup_stale_routes() {
