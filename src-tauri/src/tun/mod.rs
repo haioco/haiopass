@@ -849,34 +849,71 @@ async fn handle_dns_query(query: &[u8], peer_ip: IpAddr, ctx: &Ctx) -> Option<Ve
 /// previous single `select!` loop awaited `write_all` inline in each arm, so
 /// a blocked upload stalled downloads (and vice versa) until the peer
 /// drained, which capped full-duplex throughput badly.
-async fn relay_tcp<A, B>(mut a: A, mut b: B) -> std::io::Result<()>
+#[cfg(test)]
+async fn relay_tcp<A, B>(a: A, b: B) -> std::io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
+    relay_tcp_labeled(a, b, "").await
+}
+
+/// `relay_tcp` with a diagnostic label. Logs how the session ended, how much
+/// moved in each direction and how long it lived — a flow that dies
+/// mid-request then shows which side closed first and whether any response
+/// bytes ever arrived (empty `label` = silent, used by unit tests).
+async fn relay_tcp_labeled<A, B>(mut a: A, mut b: B, label: &str) -> std::io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let started = tokio::time::Instant::now();
     let (a_read, a_write) = tokio::io::split(&mut a);
     let (b_read, b_write) = tokio::io::split(&mut b);
     let idle = idle_timeout();
     let activity = tokio::sync::Notify::new();
+    let up_bytes = Arc::new(AtomicU64::new(0));
+    let down_bytes = Arc::new(AtomicU64::new(0));
 
-    let outcome: std::io::Result<()> = {
-        let up = pump(a_read, b_write, true, &activity);
-        let down = pump(b_read, a_write, false, &activity);
+    enum End {
+        Up(std::io::Result<()>),
+        Down(std::io::Result<()>),
+        Idle,
+    }
+    let end = {
+        let up = pump(a_read, b_write, true, &activity, up_bytes.clone());
+        let down = pump(b_read, a_write, false, &activity, down_bytes.clone());
         let watch = idle_watch(&activity, idle);
         tokio::pin!(up, down, watch);
         tokio::select! {
-            res = &mut up => res,
-            res = &mut down => res,
-            _ = &mut watch => {
-                tracing::debug!("TUN TCP session idle for {:?}, closing", idle);
-                Ok(())
-            }
+            res = &mut up => End::Up(res),
+            res = &mut down => End::Down(res),
+            _ = &mut watch => End::Idle,
         }
     };
+    if !label.is_empty() {
+        let (ended_by, detail) = match &end {
+            End::Up(Ok(())) => ("local-eof", "app closed its side".to_string()),
+            End::Up(Err(e)) => ("local-error", format!("app->remote: {e}")),
+            End::Down(Ok(())) => ("remote-eof", "remote closed the session".to_string()),
+            End::Down(Err(e)) => ("remote-error", format!("remote->app: {e}")),
+            End::Idle => ("idle", format!("no data for {idle:?}")),
+        };
+        tracing::debug!(
+            "TUN relay [{label}] {ended_by} after {:?}: up {} B, down {} B ({})",
+            started.elapsed(),
+            up_bytes.load(Ordering::Relaxed),
+            down_bytes.load(Ordering::Relaxed),
+            detail
+        );
+    }
     // The pump futures (and their borrows) are gone now; FIN both sides.
     let _ = a.shutdown().await;
     let _ = b.shutdown().await;
-    outcome
+    match end {
+        End::Up(res) | End::Down(res) => res,
+        End::Idle => Ok(()),
+    }
 }
 
 /// Copy one direction until EOF or error. Every completed chunk posts an
@@ -886,6 +923,7 @@ async fn pump<R, W>(
     mut writer: W,
     sent: bool,
     activity: &tokio::sync::Notify,
+    counter: Arc<AtomicU64>,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -898,6 +936,7 @@ where
             return Ok(());
         }
         writer.write_all(&buf[..n]).await?;
+        counter.fetch_add(n as u64, Ordering::Relaxed);
         if sent {
             crate::traffic::add_sent(n as u64);
         } else {
@@ -1071,13 +1110,14 @@ async fn relay_direct_prefixed(
     mut stream: ipstack::IpStackTcpStream,
     addr: SocketAddr,
     prefix: &[u8],
+    label: &str,
 ) -> std::io::Result<()> {
     let mut remote = marked_tcp_connect(addr).await?;
     if !prefix.is_empty() {
         remote.write_all(prefix).await?;
         crate::traffic::add_sent(prefix.len() as u64);
     }
-    relay_tcp(&mut stream, remote).await
+    relay_tcp_labeled(&mut stream, remote, label).await
 }
 
 async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
@@ -1092,7 +1132,12 @@ async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
         Dest::Tunnel(host) => match dial_gate_retry(&ctx, &host, port).await {
             Ok(remote) => {
                 tracing::debug!("TUN TCP {} -> gate {}:{} connected", peer, host, port);
-                relay_tcp(&mut stream, remote).await
+                relay_tcp_labeled(
+                    &mut stream,
+                    remote,
+                    &format!("{} -> gate {}:{}", peer, host, port),
+                )
+                .await
             }
             Err(e) => {
                 throttled_debug(format_args!("TUN TCP {} -> gate {}:{}: {}", peer, host, port, e));
@@ -1133,7 +1178,14 @@ async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
                                 })
                             };
                             match write_res {
-                                Ok(()) => relay_tcp(&mut stream, remote).await,
+                                Ok(()) => {
+                                    relay_tcp_labeled(
+                                        &mut stream,
+                                        remote,
+                                        &format!("{} -> gate {}:{} (SNI)", peer, host, port),
+                                    )
+                                    .await
+                                }
                                 Err(e) => Err(e),
                             }
                         }
@@ -1146,19 +1198,21 @@ async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
                         }
                     }
                 } else {
-                    match relay_direct_prefixed(stream, addr, &prefix).await {
+                    let label = format!("{} -> direct {} ({})", peer, addr, host);
+                    match relay_direct_prefixed(stream, addr, &prefix, &label).await {
                         Ok(()) => Ok(()),
                         Err(e) => {
-                            tracing::debug!("TUN TCP {} -> direct {} ({}): {}", peer, addr, host, e);
+                            tracing::debug!("TUN TCP {}: {}", label, e);
                             return;
                         }
                     }
                 }
             } else {
-                match relay_direct_prefixed(stream, addr, &prefix).await {
+                let label = format!("{} -> direct {}", peer, addr);
+                match relay_direct_prefixed(stream, addr, &prefix, &label).await {
                     Ok(()) => Ok(()),
                     Err(e) => {
-                        tracing::debug!("TUN TCP {} -> direct {}: {}", peer, addr, e);
+                        tracing::debug!("TUN TCP {}: {}", label, e);
                         return;
                     }
                 }
@@ -1169,10 +1223,11 @@ async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
                 tracing::debug!("TUN TCP {} -> {}: resolution failed", peer, host);
                 return;
             };
-            match relay_direct_prefixed(stream, addr, &[]).await {
+            let label = format!("{} -> direct {} ({})", peer, addr, host);
+            match relay_direct_prefixed(stream, addr, &[], &label).await {
                 Ok(()) => Ok(()),
                 Err(e) => {
-                    tracing::debug!("TUN TCP {} -> direct {} ({}): {}", peer, addr, host, e);
+                    tracing::debug!("TUN TCP {}: {}", label, e);
                     return;
                 }
             }
