@@ -433,6 +433,14 @@ where
     copy_streams_with_idle(stream, remote, label, idle_timeout()).await;
 }
 
+/// Outcome of one copied direction. A failed upload write only closes that
+/// direction; the response direction can keep streaming.
+enum PumpEnd {
+    Eof,
+    Source(std::io::Error),
+    Sink(std::io::Error),
+}
+
 async fn copy_streams_with_idle<S, U>(mut stream: S, mut remote: U, label: &str, idle: Duration)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -453,8 +461,16 @@ where
             tokio::select! {
                 res = &mut up, if !up_done => {
                     match res {
-                        Ok(()) => up_done = true,
-                        Err(e) => {
+                        PumpEnd::Eof => up_done = true,
+                        // Remote write side closed. pump_copy already drained
+                        // the local upload; let the response finish streaming.
+                        PumpEnd::Sink(e) => {
+                            if outcome.is_ok() {
+                                outcome = Err(e);
+                            }
+                            up_done = true;
+                        }
+                        PumpEnd::Source(e) => {
                             outcome = Err(e);
                             break;
                         }
@@ -462,8 +478,8 @@ where
                 }
                 res = &mut down, if !down_done => {
                     match res {
-                        Ok(()) => down_done = true,
-                        Err(e) => {
+                        PumpEnd::Eof => down_done = true,
+                        PumpEnd::Source(e) | PumpEnd::Sink(e) => {
                             outcome = Err(e);
                             break;
                         }
@@ -489,21 +505,35 @@ async fn pump_copy<R, W>(
     mut writer: W,
     sent: bool,
     activity: &Notify,
-) -> std::io::Result<()>
+) -> PumpEnd
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut buf = vec![0u8; STREAM_BUFFER_SIZE];
     loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            // Half-close: EOF this way shuts down the peer's write half
-            // only; the reverse pump keeps running until its own EOF.
+        let n = match reader.read(&mut buf).await {
+            Ok(0) => {
+                // Half-close: EOF this way shuts down the peer's write half
+                // only; the reverse pump keeps running until its own EOF.
+                let _ = writer.shutdown().await;
+                return PumpEnd::Eof;
+            }
+            Ok(n) => n,
+            Err(e) => return PumpEnd::Source(e),
+        };
+        if let Err(e) = writer.write_all(&buf[..n]).await {
             let _ = writer.shutdown().await;
-            return Ok(());
+            // Upload write failed while the response direction may still be
+            // live. Drain this direction to EOF/error and keep the reverse
+            // pump active so in-flight responses aren't cancelled.
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => return PumpEnd::Sink(e),
+                    Ok(_) => activity.notify_one(),
+                }
+            }
         }
-        writer.write_all(&buf[..n]).await?;
         if sent {
             crate::traffic::add_sent(n as u64);
         } else {
@@ -703,6 +733,82 @@ mod tests {
         let bytes = raw.as_bytes();
         let end = find_header_end(bytes).expect("complete headers");
         parse_head(bytes, end).expect("valid head")
+    }
+
+    struct BrokenWrite<S>(S);
+
+    impl<S: AsyncRead + Unpin> AsyncRead for BrokenWrite<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: Unpin> AsyncWrite for BrokenWrite<S> {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "write side closed",
+            )))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copy_streams_drains_upload_when_remote_write_side_closes() {
+        let (mut app, relay_a) = tokio::io::duplex(64);
+        let (relay_b, mut peer) = tokio::io::duplex(64);
+        let relay = tokio::spawn(copy_streams_with_idle(
+            relay_a,
+            BrokenWrite(relay_b),
+            "test",
+            Duration::from_secs(30),
+        ));
+
+        app.write_all(b"request").await.unwrap();
+        peer.write_all(b"response").await.unwrap();
+        peer.shutdown().await.unwrap();
+
+        let mut buf = [0u8; 64];
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = app.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                resp.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .expect("response must survive an upload write failure");
+        assert_eq!(resp, b"response");
+
+        app.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay should end once the upload half closes")
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
