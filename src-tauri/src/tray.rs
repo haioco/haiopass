@@ -35,8 +35,14 @@ pub async fn setup_tray(app_handle: &tauri::AppHandle) {
 
     let menu = Menu::with_items(app_handle, &[&toggle, &status, &open, &quit]).unwrap();
 
+    // Dedicated transparent tray icon (macOS menu bar / Windows taskbar):
+    // the dark app icon is illegible at tray size, so embed tray.png
+    // (transparent background) instead of the default window icon.
+    let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))
+        .unwrap_or_else(|_| app_handle.default_window_icon().unwrap().clone());
+
     let _tray = TrayIconBuilder::with_id(TRAY_ID)
-        .icon(app_handle.default_window_icon().unwrap().clone())
+        .icon(tray_icon)
         .menu(&menu)
         .tooltip("HaioBypass — Proxy: OFF")
         .on_menu_event(move |app, event| {

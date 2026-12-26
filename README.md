@@ -6,6 +6,14 @@ through HaioGate; everything else stays direct. No full-device VPN, no browser e
 [Download the latest release](https://github.com/haioco/haiopass/releases/latest) ·
 [Haio panel](https://my.haio.ir) · [Anti-sanction service](https://haio.ir/تحریم-شکن/)
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="HaioBypass home screen on macOS (dark theme)" width="440" />
+</p>
+
+<p align="center">
+  <img src="docs/haio-logo.png" alt="Haio logo" width="120" />
+</p>
+
 ---
 
 ## What it does

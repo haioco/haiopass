@@ -3,6 +3,22 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
+## 3.5.0-0 (beta) — Arena UI redesign
+
+- **Frameless macOS window:** decorations removed; the transparent window is clipped with the
+  native 28px corner radius and a shadow, and the traffic-light buttons moved into a custom
+  50px title row.
+- **Arena-template home:** a bigger power orb (+20px on every side), status pill, segmented
+  Proxy/Tunnel switch, and a live traffic card (up/down rates, session total) with a
+  sparkline drawn like the Arena web template.
+- **Contour rings:** wavy closed lines around the orb (ported from the Flutter client's
+  `_Contours` painter), tinted and static, behind the switch.
+- **New icon set + font:** every app icon replaced with the Hugeicons Rounded/Bulk set;
+  the AradFD font is bundled for all UI text.
+- **Themed surfaces:** Bypass list rows, Settings cards, fields, switches and the theme
+  segmented control now share the preset-card glass language and follow dark/light themes.
+- **Default window 440×860** (minimum height 600) so the taller home fits without scrolling.
+
 ## Unreleased (beta)
 
 - **Tunnel mode (Linux beta):** Proxy/Tunnel switch on the home screen (synced with Settings)

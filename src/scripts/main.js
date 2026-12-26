@@ -14,6 +14,24 @@ const toggleTitle = $('toggleTitle');
 const domainCount = $('domainCount');
 const domainMeta = $('domainMeta');
 const statusBadge = $('statusBadge');
+
+// Manual window controls for the frameless window (native title bar removed
+// in tauri.conf.json). Close still goes through the Rust close handler, so
+// the hide-to-tray behaviour is preserved.
+for (const [id, action] of [
+  ['winClose', 'close'],
+  ['winMinimize', 'minimize'],
+  ['winMaximize', 'toggleMaximize'],
+]) {
+  $(id)?.addEventListener('click', async () => {
+    try {
+      const win = window.__TAURI__?.window?.getCurrentWindow?.();
+      if (win?.[action]) await win[action]();
+    } catch (_) {
+      /* window API unavailable (e.g. plain browser preview) */
+    }
+  });
+}
 const statDomains = $('statDomains');
 const statBypass = $('statBypass');
 const statServer = $('statServer');
@@ -63,6 +81,7 @@ const bypassCount = $('bypassCount');
 const quickBypassCount = $('quickBypassCount');
 const btnAddBypass = $('btnAddBypass');
 const btnRefreshDomains = $('btnRefreshDomains');
+const btnRefreshDomainsLabel = $('btnRefreshDomainsLabel');
 const btnCopyConfig = $('btnCopyConfig');
 const shareWarnModal = $('shareWarnModal');
 const shareWarnCopy = $('shareWarnCopy');
@@ -431,8 +450,10 @@ function setConn(state, text) {
   connState = state;
   connDot.className = `conn-dot ${state}`;
   connText.textContent = text;
-  connStatus.className = `conn-status ${state}`;
+  connStatus.className = state;
   statusOrb.dataset.state = state;
+  const heroCard = $('heroCard');
+  if (heroCard) heroCard.dataset.state = state;
 }
 
 function formatTimestamp(ts) {
@@ -491,18 +512,19 @@ function renderActiveConfigBadge(data) {
   const node = $('activeConfigBadge');
   if (!node) return;
   const t = translations[currentLang];
+  const textNode = node.querySelector('[data-badge-text]') || node;
   const device = data?.deviceIdentity;
   if (device) {
-    node.textContent = t.hgDeviceBadge.replace(
+    textNode.textContent = t.hgDeviceBadge.replace(
       '{id}',
       device.fingerprintPrefix ? device.fingerprintPrefix.slice(0, 8) : ''
     );
     node.classList.remove('hidden');
   } else if (data?.configSource === 'haiogate') {
-    node.textContent = t.hgTab;
+    textNode.textContent = t.hgTab;
     node.classList.remove('hidden');
   } else {
-    node.textContent = '';
+    textNode.textContent = '';
     node.classList.add('hidden');
   }
 }
@@ -631,6 +653,8 @@ document.addEventListener('keydown', (event) => {
  * second while connected and shows the rate plus the session total. */
 let trafficTimer = null;
 let trafficPrev = null;
+let trafficHistUp = [];
+let trafficHistDown = [];
 // Last time the live meter saw bytes move; lets the zero-traffic warning
 // (which lives on the health-check result) notice TUN traffic that never
 // dials the gate from this process (direct destinations, helper dials).
@@ -659,6 +683,11 @@ function stopTrafficPolling() {
     trafficTimer = null;
   }
   trafficPrev = null;
+  trafficHistUp = [];
+  trafficHistDown = [];
+  for (const id of ['trafficDownArea', 'trafficDownLine', 'trafficUpLine']) {
+    $(id)?.setAttribute('d', '');
+  }
   lastTrafficAt = 0;
   trafficRow?.classList.add('hidden');
 }
@@ -680,7 +709,29 @@ function renderTraffic(stats) {
   if (upRate > 0 || downRate > 0) lastTrafficAt = Date.now();
   if (trafficUp) trafficUp.textContent = `${formatBytes(upRate)}/s`;
   if (trafficDown) trafficDown.textContent = `${formatBytes(downRate)}/s`;
-  if (trafficTotal) trafficTotal.textContent = `${t.trafficTotal}: ${formatBytes(sent + recv)}`;
+  if (trafficTotal) {
+    const totalValue = trafficTotal.querySelector('[data-traffic-total-value]');
+    if (totalValue) totalValue.textContent = formatBytes(sent + recv);
+    else trafficTotal.textContent = `${t.trafficTotal}: ${formatBytes(sent + recv)}`;
+  }
+  // Sparkline history (last 30 one-second samples), drawn like the template.
+  trafficHistUp = [...trafficHistUp, upRate].slice(-30);
+  trafficHistDown = [...trafficHistDown, downRate].slice(-30);
+  const sparkMax = Math.max(1, ...trafficHistDown, ...trafficHistUp);
+  const buildSpark = (vals) => {
+    if (vals.length < 2) return { line: '', area: '' };
+    const w = 100;
+    const h = 32;
+    const step = w / (vals.length - 1);
+    const pts = vals.map((v, i) => [i * step, h - 2 - (v / sparkMax) * (h - 6)]);
+    const line = pts.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`).join(' ');
+    return { line, area: `${line} L${w} ${h} L0 ${h} Z` };
+  };
+  const downSpark = buildSpark(trafficHistDown);
+  const upSpark = buildSpark(trafficHistUp);
+  $('trafficDownArea')?.setAttribute('d', downSpark.area);
+  $('trafficDownLine')?.setAttribute('d', downSpark.line);
+  $('trafficUpLine')?.setAttribute('d', upSpark.line);
   if (trafficUpItem) trafficUpItem.title = t.trafficSent;
   if (trafficDownItem) trafficDownItem.title = t.trafficRecv;
   trafficRow.classList.remove('hidden');
@@ -712,6 +763,8 @@ function renderConnectionMode(data) {
   modeTunBtn?.classList.toggle('active', mode === 'tun');
   modeProxyBtn?.setAttribute('aria-pressed', mode === 'proxy' ? 'true' : 'false');
   modeTunBtn?.setAttribute('aria-pressed', mode === 'tun' ? 'true' : 'false');
+  const modeSeg = $('modeSeg');
+  if (modeSeg) modeSeg.dataset.i = mode === 'tun' ? '1' : '0';
 
   if (connectionModeSelect) {
     if (connectionModeSelect.value !== mode) connectionModeSelect.value = mode;
@@ -805,8 +858,10 @@ function applyStatusLabels(data, skipHealth = false) {
   const enabled = Boolean(data.enabled);
   needsProxyConsent = enabled && data.proxyConsent === false && data.connectionMode !== 'tun';
   toggle.checked = enabled;
-  statusBadge.textContent = enabled ? 'ON' : 'OFF';
-  statusBadge.classList.toggle('on', enabled);
+  if (statusBadge) {
+    statusBadge.textContent = enabled ? 'ON' : 'OFF';
+    statusBadge.classList.toggle('on', enabled);
+  }
   toggleTitle.textContent = needsProxyConsent
     ? t.consentNeeded
     : enabled && data.connectionMode === 'tun' && data.tunActive !== false
@@ -870,7 +925,7 @@ function updateDomainMeta(data) {
     const link = document.createElement('a');
     link.className = 'domain-link';
     link.href = '#';
-    link.textContent = t.domainsLink;
+    link.innerHTML = `${t.domainsLink} <svg class="domain-link-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path opacity="0.4" fill-rule="evenodd" clip-rule="evenodd" d="M16.8088 4.19116C15.2206 2.60295 12.6456 2.60295 11.0574 4.19116L8.19116 7.05741C6.60295 8.64563 6.60295 11.2206 8.19116 12.8088C9.73975 14.3574 12.2271 14.3961 13.8219 12.9247C14.2279 12.5503 14.8605 12.5757 15.235 12.9817C15.6095 13.3876 15.584 14.0202 15.1781 14.3947C12.7976 16.5909 9.08752 16.5336 6.77695 14.2231C4.40768 11.8538 4.40768 8.01246 6.77695 5.6432L9.6432 2.77695C12.0125 0.407685 15.8538 0.407685 18.2231 2.77695C20.5923 5.14621 20.5923 8.98754 18.2231 11.3568L17.7587 11.8211C17.3682 12.2117 16.735 12.2117 16.3445 11.8211C15.954 11.4306 15.954 10.7975 16.3445 10.4069L16.8088 9.94258C18.3971 8.35437 18.3971 5.77937 16.8088 4.19116Z" fill="currentColor"/><path fill-rule="evenodd" clip-rule="evenodd" d="M5.68501 12.7371C3.40809 15.1129 3.43874 18.8848 5.77695 21.223C8.14621 23.5923 11.9875 23.5923 14.3568 21.223L17.2231 18.3568C19.5923 15.9875 19.5923 12.1462 17.2231 9.77694C14.9125 7.46636 11.2024 7.40914 8.82193 9.60526C8.416 9.97975 8.39052 10.6124 8.765 11.0183C9.13949 11.4243 9.77214 11.4497 10.1781 11.0753C11.7729 9.60392 14.2602 9.64256 15.8088 11.1912C17.3971 12.7794 17.3971 15.3544 15.8088 16.9426L12.9426 19.8088C11.3544 21.397 8.77937 21.397 7.19116 19.8088C5.70006 18.3177 5.60888 15.9568 6.91764 14.3594C6.87019 14.3148 6.82329 14.2694 6.77695 14.2231C6.32784 13.7739 5.96386 13.2719 5.68501 12.7371Z" fill="currentColor"/></svg>`;
     link.addEventListener('click', (event) => {
       event.preventDefault();
       if (window.__TAURI__?.shell?.open) {
@@ -1231,8 +1286,10 @@ btnDeleteConfig.addEventListener('click', async () => {
       syncPortalActiveConfig();
       lastStatus = null;
       toggle.checked = false;
-      statusBadge.textContent = 'OFF';
-      statusBadge.classList.remove('on');
+      if (statusBadge) {
+        statusBadge.textContent = 'OFF';
+        statusBadge.classList.remove('on');
+      }
       toggleTitle.textContent = t.proxyDisabled;
       domainCount.textContent = '';
       domainMeta.innerHTML = '';
@@ -1474,7 +1531,7 @@ function bypassEmptyState(message, hint) {
 
   const icon = document.createElement('span');
   icon.innerHTML =
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6l7-3z"/><path d="M8.5 12h7"/></svg>';
+    '<svg viewBox="0 0 24 25" fill="none" aria-hidden="true"><path opacity="0.4" d="M7.75783 2.93555C8.94996 2.31794 10.3168 1.75 11.9981 1.75C13.6794 1.75 15.0467 2.31795 16.2395 2.93554C16.5998 3.12212 16.9346 3.30669 17.2545 3.48308L17.2546 3.48309C18.0376 3.91479 18.7317 4.29744 19.4937 4.54044C19.9409 4.68307 20.3371 4.80941 20.618 4.91946C20.8825 5.02304 21.1967 5.16499 21.4197 5.41278C21.6201 5.63537 21.723 5.88529 21.7912 6.12434C21.8532 6.34133 21.9061 6.63515 21.9569 6.917C23.1952 13.7824 20.4909 20.2869 13.8807 22.8179C13.2309 23.0667 12.7524 23.25 12.0014 23.25C11.2503 23.25 10.7718 23.0667 10.122 22.8179C3.51154 20.287 0.804551 13.7827 2.04249 6.91705C2.09328 6.63523 2.14621 6.34148 2.20814 6.1245C2.27636 5.88547 2.37926 5.63558 2.57954 5.41299C2.8025 5.1652 3.11675 5.02321 3.38117 4.9196C3.66209 4.80951 4.05832 4.6831 4.5056 4.54039C5.26717 4.2974 5.96064 3.91486 6.7431 3.48322L6.74312 3.48321C7.06292 3.3068 7.39758 3.12218 7.75783 2.93555Z" fill="currentColor"/><path d="M17.9426 9.16643C18.127 9.68702 17.8544 10.2585 17.3338 10.4429C16.8002 10.6319 16.1837 11.0388 15.5307 11.6115C14.888 12.1751 14.2628 12.8521 13.7091 13.5159C13.1572 14.1774 12.6885 14.8111 12.3574 15.2801C12.1922 15.5141 11.8441 16.0365 11.8441 16.0365C11.6508 16.3406 11.3087 16.5174 10.9489 16.499C10.5889 16.4805 10.2668 16.2698 10.1056 15.9475C9.66489 15.0661 9.11042 14.5149 8.90638 14.4959C8.39799 14.4487 8 14.021 8 13.5003C8 12.948 8.44772 12.5003 9 12.5003C9.55228 12.5003 9.9053 12.7353 10.1797 12.9182C10.454 13.1011 10.7416 13.3538 11.0304 13.6997C11.3456 13.2689 11.734 12.7613 12.1733 12.2347C12.7666 11.5235 13.465 10.7629 14.212 10.1078C14.9486 9.46179 15.788 8.86865 16.6662 8.55765C17.1868 8.37327 17.7582 8.64583 17.9426 9.16643Z" fill="currentColor"/></svg>';
   empty.appendChild(icon);
 
   const text = document.createElement('span');
@@ -1498,7 +1555,7 @@ function bypassRow(domain) {
   const globe = document.createElement('span');
   globe.className = 'globe';
   globe.innerHTML =
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18z"/></svg>';
+    '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M14.1219 2.42494L13.4589 1.51013C13.3666 1.38275 13.3205 1.31907 13.2501 1.28619C13.1798 1.25332 13.1052 1.2585 12.956 1.26887C11.2563 1.38696 9.70751 2.05341 8.48518 3.09261C8.42063 3.14749 8.46021 3.24738 8.54479 3.25236C9.52542 3.31009 10.0473 3.85491 10.6189 4.45921C11.5024 5.39328 12.1971 5.31605 12.5228 5.14389C12.6559 5.07354 12.6804 5.02376 12.6888 5.0066L12.6894 5.00536C12.716 4.95167 12.7271 4.89428 12.7667 4.67698C12.7998 4.49538 12.8573 4.18363 13.0565 3.88263C13.2672 3.56432 13.5817 3.33226 13.9964 3.16784C14.1693 3.0993 14.2225 3.00334 14.2417 2.91286C14.2656 2.80011 14.2463 2.62069 14.1219 2.42494Z" fill="currentColor"/><path d="M15.0713 16.3543C15.1862 16.4505 15.2436 16.4987 15.3162 16.5143C15.3888 16.5299 15.4573 16.5107 15.5944 16.4724C18.063 15.7809 20.0337 13.8971 20.8471 11.4808C20.9538 11.1637 21.0072 11.0052 20.9174 10.8802C20.8276 10.7553 20.6511 10.7553 20.2981 10.7553H20.0007C19.5009 10.7553 19.2273 10.9397 18.826 11.216L18.8117 11.2258C18.3967 11.5115 17.7907 11.9288 16.8536 11.7413C15.6187 11.4942 15.0282 11.5599 14.7736 11.6776C14.6787 11.7215 14.6406 11.7678 14.6137 11.822C14.578 11.894 14.5423 12.0255 14.5423 12.2572L14.5424 12.3444C14.5426 12.8556 14.5428 13.2419 14.4551 13.5942C14.3638 13.9608 14.1823 14.2725 13.9589 14.6563L13.9207 14.7218C13.7757 14.9714 13.748 15.1096 13.7509 15.1739C13.7519 15.1956 13.7562 15.2141 13.7712 15.2399C13.7886 15.2696 13.832 15.3277 13.9366 15.4053C13.9486 15.4141 13.9603 15.4233 13.9716 15.4329L15.0713 16.3543Z" fill="currentColor"/><path opacity="0.4" d="M15.5408 1.91473C15.4432 1.70221 15.3944 1.59595 15.4372 1.5472C15.4799 1.49846 15.5824 1.53008 15.7874 1.59334C18.951 2.56974 21.25 5.51843 21.25 9.00437C21.25 9.1438 21.1353 9.25451 20.9959 9.25451H20C19.0266 9.25451 18.4232 9.67059 18.0089 9.95627L17.9751 9.97953C17.5739 10.2557 17.433 10.3269 17.1471 10.2696C15.882 10.0165 14.8684 9.98019 14.1437 10.3153C13.7491 10.4977 13.4538 10.7837 13.2697 11.1541C13.0945 11.5069 13.0416 11.8925 13.0416 12.2573C13.0416 12.895 13.0362 13.0815 12.9989 13.2313C12.9654 13.3659 12.9024 13.4872 12.6234 13.9674C12.4302 14.2997 12.2296 14.7435 12.2517 15.2405C12.2757 15.7833 12.555 16.2426 13.0235 16.5967C13.0846 16.6479 13.0459 16.746 12.9664 16.7406C8.93511 16.4663 5.75 13.1075 5.75 9.00437C5.75 7.62724 6.10879 6.33395 6.73795 5.21299C6.85919 4.99698 6.91981 4.88898 7.03683 4.82046C7.15385 4.75195 7.28854 4.75195 7.55792 4.75195H8.47603C8.79051 4.77416 8.95032 4.87935 9.52878 5.49091C10.7445 6.77617 12.149 7.03858 13.2228 6.47097C13.6112 6.26567 13.8722 5.99578 14.0327 5.67187C14.1602 5.41454 14.2071 5.1445 14.2335 4.99253L14.2417 4.94614C14.2733 4.77267 14.2918 4.73349 14.3065 4.71129C14.3113 4.70385 14.3517 4.6411 14.5482 4.56319C15.1782 4.31343 15.5824 3.81714 15.7082 3.2248C15.8042 2.7728 15.7278 2.32193 15.5408 1.91473Z" fill="currentColor"/><path fill-rule="evenodd" clip-rule="evenodd" d="M7.21699 1.30292C7.60198 1.6989 7.59306 2.33201 7.19708 2.71699C5.53044 4.33735 4.5 6.59051 4.5 9.08251C4.5 13.9997 8.52161 18 13.5 18C15.9559 18 18.1791 17.0267 19.8029 15.448C20.1989 15.063 20.832 15.072 21.217 15.4679C21.602 15.8639 21.5931 16.497 21.1971 16.882C19.2134 18.8106 16.495 20 13.5 20V21H14.5C15.0523 21 15.5 21.4477 15.5 22C15.5 22.5523 15.0523 23 14.5 23H10.5C9.94772 23 9.5 22.5523 9.5 22C9.5 21.4477 9.94772 21 10.5 21H11.5V19.8199C6.38488 18.8869 2.5 14.4404 2.5 9.08251C2.5 6.02589 3.76683 3.26255 5.80292 1.28301C6.1989 0.898021 6.83201 0.906936 7.21699 1.30292Z" fill="currentColor"/></svg>';
   item.appendChild(globe);
 
   const label = document.createElement('span');
@@ -1511,7 +1568,7 @@ function bypassRow(domain) {
   remove.type = 'button';
   remove.className = 'bypass-remove';
   remove.innerHTML =
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+    '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path opacity="0.4" fill-rule="evenodd" clip-rule="evenodd" d="M19.8841 4.11612C20.3723 4.60427 20.3723 5.39573 19.8841 5.88388L5.88413 19.8839C5.39597 20.372 4.60452 20.372 4.11636 19.8839C3.62821 19.3957 3.62821 18.6043 4.11636 18.1161L18.1164 4.11612C18.6045 3.62796 19.396 3.62796 19.8841 4.11612Z" fill="currentColor"/><path fill-rule="evenodd" clip-rule="evenodd" d="M4.11636 4.11612C4.60452 3.62796 5.39597 3.62796 5.88413 4.11612L19.8841 18.1161C20.3723 18.6043 20.3723 19.3957 19.8841 19.8839C19.396 20.372 18.6045 20.372 18.1164 19.8839L4.11636 5.88388C3.62821 5.39573 3.62821 4.60427 4.11636 4.11612Z" fill="currentColor"/></svg>';
   remove.title = t.bypassRemove;
   remove.setAttribute('aria-label', `${t.bypassRemove}: ${domain}`);
   remove.addEventListener('click', () => removeBypassDomain(domain, remove));
@@ -1688,7 +1745,9 @@ btnRefreshDomains.addEventListener('click', async () => {
 
   const tick = () => {
     const remaining = Math.ceil((10000 - (Date.now() - lastRefreshTime)) / 1000);
-    btnRefreshDomains.textContent = remaining > 0 ? `${remaining}s` : t.refreshDomains;
+    const label = remaining > 0 ? `${remaining}s` : t.refreshDomains;
+    if (btnRefreshDomainsLabel) btnRefreshDomainsLabel.textContent = label;
+    else btnRefreshDomains.textContent = label;
   };
   refreshTimer = setInterval(tick, 500);
 
@@ -1700,7 +1759,8 @@ btnRefreshDomains.addEventListener('click', async () => {
   } finally {
     clearInterval(refreshTimer);
     refreshTimer = null;
-    btnRefreshDomains.textContent = t.refreshDomains;
+    if (btnRefreshDomainsLabel) btnRefreshDomainsLabel.textContent = t.refreshDomains;
+    else btnRefreshDomains.textContent = t.refreshDomains;
     btnRefreshDomains.disabled = false;
     btnRefreshDomains.classList.remove('refreshing');
   }

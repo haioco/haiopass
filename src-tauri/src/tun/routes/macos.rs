@@ -183,6 +183,58 @@ fn clear_dns() {
     let _ = run_script("scutil", &format!("remove {DNS_KEY}\nquit\n"));
 }
 
+/// Drop the macOS resolver cache after changing the scutil DNS layout.
+/// Without this mDNSResponder keeps serving the real A/AAAA answers it
+/// cached before the tunnel existed, so apps skip the fake-IP path and
+/// connect directly to addresses that should be tunneled.
+fn flush_dns_cache() {
+    run_best("dscacheutil", &["-flushcache"]);
+    run_best("killall", &["-HUP", "mDNSResponder"]);
+}
+
+/// True for the loopback PAC URL this app installs in proxy mode. A leftover
+/// local PAC from an earlier proxy-mode session would keep apps pointed at
+/// 127.0.0.1:<port> instead of letting the TUN routes carry their traffic.
+fn is_local_pac_url(url: &str) -> bool {
+    let url = url.trim();
+    (url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:"))
+        && url.ends_with("/pac.js")
+}
+
+/// Disable our own leftover PAC proxy (best effort, root helper only). Never
+/// touches a PAC that is not ours.
+fn clear_stale_local_pac() {
+    let Ok(out) = run("networksetup", &["-listallnetworkservices"]) else {
+        return;
+    };
+    let services: Vec<String> = out
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('*'))
+        .map(str::to_string)
+        .collect();
+    for service in services {
+        let Ok(info) = run("networksetup", &["-getautoproxyurl", &service]) else {
+            continue;
+        };
+        if !info.contains("Enabled: Yes") {
+            continue;
+        }
+        let is_ours = info
+            .lines()
+            .find_map(|line| line.strip_prefix("URL:"))
+            .map(|url| is_local_pac_url(url))
+            .unwrap_or(false);
+        if is_ours {
+            match run("networksetup", &["-setautoproxystate", &service, "off"]) {
+                Ok(_) => tracing::info!("TUN: disabled stale local PAC on {service:?}"),
+                Err(e) => tracing::warn!("TUN: could not disable local PAC on {service:?}: {e}"),
+            }
+        }
+    }
+}
+
 fn add_route(args: &[&str]) -> Result<(), String> {
     if let Err(e) = run("route", args) {
         return Err(e);
@@ -257,6 +309,40 @@ pub fn refresh_gate_ip(saved: &mut SavedRoutes, gate_ip: Ipv4Addr) -> Result<(),
     Ok(())
 }
 
+fn add_scoped_bypass_routes(saved: &SavedRoutes) -> Result<(), String> {
+    let dev = saved.orig_device.as_str();
+    let gw = saved.orig_gateway.map(|g| g.to_string());
+    let gw_ref = gw.as_deref();
+    for net in ["0.0.0.0/1", "128.0.0.0/1"] {
+        // Remove stale duplicate before adding (best effort).
+        match gw_ref {
+            Some(gw) => run_best("route", &["delete", "-net", "-ifscope", dev, net, gw]),
+            None => run_best("route", &["delete", "-net", "-ifscope", dev, net, "-interface", dev]),
+        }
+        let res = match gw_ref {
+            Some(gw) => add_route(&["add", "-net", "-ifscope", dev, net, gw]),
+            None => add_route(&["add", "-net", "-ifscope", dev, net, "-interface", dev]),
+        };
+        if let Err(e) = res {
+            delete_scoped_bypass_routes(saved);
+            return Err(format!("scoped bypass route {net} on {dev}: {e}"));
+        }
+    }
+    Ok(())
+}
+
+fn delete_scoped_bypass_routes(saved: &SavedRoutes) {
+    let dev = saved.orig_device.as_str();
+    let gw = saved.orig_gateway.map(|g| g.to_string());
+    let gw_ref = gw.as_deref();
+    for net in ["0.0.0.0/1", "128.0.0.0/1"] {
+        match gw_ref {
+            Some(gw) => run_best("route", &["delete", "-net", "-ifscope", dev, net, gw]),
+            None => run_best("route", &["delete", "-net", "-ifscope", dev, net, "-interface", dev]),
+        }
+    }
+}
+
 fn apply_inner(saved: &mut SavedRoutes) -> Result<(), String> {
     let tun = saved.tun_name.as_str();
     // 0. Give the utun its address. Creating the utun alone does not
@@ -285,29 +371,45 @@ fn apply_inner(saved: &mut SavedRoutes) -> Result<(), String> {
         }
     }
 
-    // 2. Two /1 routes: more specific than the physical default, so all
+    // 2. Scoped /1 bypass routes on the physical interface. Engine sockets
+    // are pinned with IP_BOUND_IF to orig_device; without an interface-scoped
+    // route they hit the unscoped utun /1 routes and fail with ENETUNREACH.
+    add_scoped_bypass_routes(saved)?;
+
+    // 3. Two /1 routes: more specific than the physical default, so all
     // ordinary traffic enters the TUN without replacing the default.
-    add_route(&["add", "-net", "0.0.0.0/1", "-interface", tun])?;
+    add_route(&["add", "-net", "0.0.0.0/1", "-interface", tun]).map_err(|e| {
+        delete_scoped_bypass_routes(saved);
+        e
+    })?;
     if let Err(e) = add_route(&["add", "-net", "128.0.0.0/1", "-interface", tun]) {
         run_best("route", &["delete", "-net", "0.0.0.0/1", "-interface", tun]);
+        delete_scoped_bypass_routes(saved);
         return Err(e);
     }
 
-    // 3. DNS capture via scutil dynamic store (runtime; no file edits).
+    // 4. DNS capture via scutil dynamic store (runtime; no file edits).
     if let Err(e) = set_dns() {
         run_best("route", &["delete", "-net", "0.0.0.0/1", "-interface", tun]);
         run_best("route", &["delete", "-net", "128.0.0.0/1", "-interface", tun]);
+        delete_scoped_bypass_routes(saved);
         return Err(format!("scutil DNS takeover failed: {e}"));
     }
     saved.dns_added = true;
+    // Drop cached real-IP answers and stale loopback PAC so new lookups take
+    // the fake-IP path and traffic actually enters the TUN.
+    flush_dns_cache();
+    clear_stale_local_pac();
     Ok(())
 }
 
 fn restore_inner(saved: &SavedRoutes) {
     clear_dns();
+    flush_dns_cache();
     let tun = saved.tun_name.as_str();
     run_best("route", &["delete", "-net", "0.0.0.0/1", "-interface", tun]);
     run_best("route", &["delete", "-net", "128.0.0.0/1", "-interface", tun]);
+    delete_scoped_bypass_routes(saved);
     if let Some(gate_ip) = saved.gate_ip {
         let host = gate_ip.to_string();
         run_best("route", &["delete", "-host", &host]);
@@ -340,8 +442,31 @@ pub fn cleanup_stale() -> Result<(), String> {
         }
     }
     clear_dns();
+    flush_dns_cache();
     let _ = std::fs::remove_file(path);
     Ok(())
+}
+
+/// Short routing/DNS snapshot for the helper log: verifies where an ordinary
+/// destination and the gate server actually resolve after `apply`.
+pub fn route_snapshot(saved: &SavedRoutes) -> String {
+    let default = run("route", &["-n", "get", "1.1.1.1"]).unwrap_or_else(|e| e);
+    let gate = saved
+        .gate_ip
+        .map(|ip| {
+            let out = run("route", &["-n", "get", &ip.to_string()]).unwrap_or_else(|e| e);
+            out
+        })
+        .unwrap_or_default();
+    format!(
+        "orig gw={:?} dev={} ifindex={} tun={} -> route 1.1.1.1: {} | route gate: {}",
+        saved.orig_gateway,
+        saved.orig_device,
+        saved.orig_if_index,
+        saved.tun_name,
+        default.trim().replace('\n', " ; "),
+        gate.trim().replace('\n', " ; ")
+    )
 }
 
 /// Pin an engine-owned socket to the physical uplink (IP_BOUND_IF) so its
@@ -394,5 +519,14 @@ mod tests {
     fn skips_tun_and_stub_nameservers() {
         let out = "resolver #1\n  nameserver[0] : 127.0.0.53\n  nameserver[1] : 10.231.231.1\n  nameserver[2] : 8.8.8.8\n";
         assert_eq!(parse_scutil_dns(out), Some(Ipv4Addr::new(8, 8, 8, 8)));
+    }
+
+    #[test]
+    fn detects_only_own_loopback_pac_url() {
+        assert!(is_local_pac_url("http://127.0.0.1:11032/pac.js"));
+        assert!(is_local_pac_url("http://localhost:11032/pac.js"));
+        assert!(!is_local_pac_url("http://127.0.0.1:11032/other.js"));
+        assert!(!is_local_pac_url("http://proxy.example.com/pac.js"));
+        assert!(!is_local_pac_url("https://127.0.0.1:11032/pac.js"));
     }
 }
