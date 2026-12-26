@@ -309,6 +309,40 @@ pub fn refresh_gate_ip(saved: &mut SavedRoutes, gate_ip: Ipv4Addr) -> Result<(),
     Ok(())
 }
 
+fn add_scoped_bypass_routes(saved: &SavedRoutes) -> Result<(), String> {
+    let dev = saved.orig_device.as_str();
+    let gw = saved.orig_gateway.map(|g| g.to_string());
+    let gw_ref = gw.as_deref();
+    for net in ["0.0.0.0/1", "128.0.0.0/1"] {
+        // Remove stale duplicate before adding (best effort).
+        match gw_ref {
+            Some(gw) => run_best("route", &["delete", "-net", "-ifscope", dev, net, gw]),
+            None => run_best("route", &["delete", "-net", "-ifscope", dev, net, "-interface", dev]),
+        }
+        let res = match gw_ref {
+            Some(gw) => add_route(&["add", "-net", "-ifscope", dev, net, gw]),
+            None => add_route(&["add", "-net", "-ifscope", dev, net, "-interface", dev]),
+        };
+        if let Err(e) = res {
+            delete_scoped_bypass_routes(saved);
+            return Err(format!("scoped bypass route {net} on {dev}: {e}"));
+        }
+    }
+    Ok(())
+}
+
+fn delete_scoped_bypass_routes(saved: &SavedRoutes) {
+    let dev = saved.orig_device.as_str();
+    let gw = saved.orig_gateway.map(|g| g.to_string());
+    let gw_ref = gw.as_deref();
+    for net in ["0.0.0.0/1", "128.0.0.0/1"] {
+        match gw_ref {
+            Some(gw) => run_best("route", &["delete", "-net", "-ifscope", dev, net, gw]),
+            None => run_best("route", &["delete", "-net", "-ifscope", dev, net, "-interface", dev]),
+        }
+    }
+}
+
 fn apply_inner(saved: &mut SavedRoutes) -> Result<(), String> {
     let tun = saved.tun_name.as_str();
     // 0. Give the utun its address. Creating the utun alone does not
@@ -337,18 +371,28 @@ fn apply_inner(saved: &mut SavedRoutes) -> Result<(), String> {
         }
     }
 
-    // 2. Two /1 routes: more specific than the physical default, so all
+    // 2. Scoped /1 bypass routes on the physical interface. Engine sockets
+    // are pinned with IP_BOUND_IF to orig_device; without an interface-scoped
+    // route they hit the unscoped utun /1 routes and fail with ENETUNREACH.
+    add_scoped_bypass_routes(saved)?;
+
+    // 3. Two /1 routes: more specific than the physical default, so all
     // ordinary traffic enters the TUN without replacing the default.
-    add_route(&["add", "-net", "0.0.0.0/1", "-interface", tun])?;
+    add_route(&["add", "-net", "0.0.0.0/1", "-interface", tun]).map_err(|e| {
+        delete_scoped_bypass_routes(saved);
+        e
+    })?;
     if let Err(e) = add_route(&["add", "-net", "128.0.0.0/1", "-interface", tun]) {
         run_best("route", &["delete", "-net", "0.0.0.0/1", "-interface", tun]);
+        delete_scoped_bypass_routes(saved);
         return Err(e);
     }
 
-    // 3. DNS capture via scutil dynamic store (runtime; no file edits).
+    // 4. DNS capture via scutil dynamic store (runtime; no file edits).
     if let Err(e) = set_dns() {
         run_best("route", &["delete", "-net", "0.0.0.0/1", "-interface", tun]);
         run_best("route", &["delete", "-net", "128.0.0.0/1", "-interface", tun]);
+        delete_scoped_bypass_routes(saved);
         return Err(format!("scutil DNS takeover failed: {e}"));
     }
     saved.dns_added = true;
@@ -365,6 +409,7 @@ fn restore_inner(saved: &SavedRoutes) {
     let tun = saved.tun_name.as_str();
     run_best("route", &["delete", "-net", "0.0.0.0/1", "-interface", tun]);
     run_best("route", &["delete", "-net", "128.0.0.0/1", "-interface", tun]);
+    delete_scoped_bypass_routes(saved);
     if let Some(gate_ip) = saved.gate_ip {
         let host = gate_ip.to_string();
         run_best("route", &["delete", "-host", &host]);
