@@ -805,6 +805,12 @@ async fn handle_dns_query(query: &[u8], peer_ip: IpAddr, ctx: &Ctx) -> Option<Ve
 /// previous single `select!` loop awaited `write_all` inline in each arm, so
 /// a blocked upload stalled downloads (and vice versa) until the peer
 /// drained, which capped full-duplex throughput badly.
+///
+/// EOF is a half-close, not a teardown: when one direction ends, its pump
+/// shuts down the peer's write half and the reverse direction keeps
+/// pumping until it ends, errors, or the idle watch fires. Cancelling both
+/// directions on the first EOF truncated in-flight responses and surfaced
+/// at apps as ECONNRESET ("connection lost while reading the response").
 async fn relay_tcp<A, B>(mut a: A, mut b: B) -> std::io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -820,14 +826,36 @@ where
         let down = pump(b_read, a_write, false, &activity);
         let watch = idle_watch(&activity, idle);
         tokio::pin!(up, down, watch);
-        tokio::select! {
-            res = &mut up => res,
-            res = &mut down => res,
-            _ = &mut watch => {
-                tracing::debug!("TUN TCP session idle for {:?}, closing", idle);
-                Ok(())
+        let mut up_done = false;
+        let mut down_done = false;
+        let mut outcome = Ok(());
+        while !up_done || !down_done {
+            tokio::select! {
+                res = &mut up, if !up_done => {
+                    match res {
+                        Ok(()) => up_done = true,
+                        Err(e) => {
+                            outcome = Err(e);
+                            break;
+                        }
+                    }
+                }
+                res = &mut down, if !down_done => {
+                    match res {
+                        Ok(()) => down_done = true,
+                        Err(e) => {
+                            outcome = Err(e);
+                            break;
+                        }
+                    }
+                }
+                _ = &mut watch => {
+                    tracing::debug!("TUN TCP session idle for {:?}, closing", idle);
+                    break;
+                }
             }
         }
+        outcome
     };
     // The pump futures (and their borrows) are gone now; FIN both sides.
     let _ = a.shutdown().await;
@@ -851,6 +879,9 @@ where
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
+            // Half-close: no more data this way, but the reverse direction
+            // may still be active — tell the peer, don't tear the relay down.
+            let _ = writer.shutdown().await;
             return Ok(());
         }
         writer.write_all(&buf[..n]).await?;
@@ -1446,6 +1477,46 @@ mod tests {
     fn idle_timeouts_allow_long_streaming_calls() {
         assert_eq!(IDLE_TIMEOUT, Duration::from_secs(1800));
         assert_eq!(GAMING_IDLE_TIMEOUT, Duration::from_secs(3600));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_tcp_propagates_half_close_and_keeps_reverse_open() {
+        let (mut app, relay_a) = tokio::io::duplex(64);
+        let (relay_b, mut peer) = tokio::io::duplex(64);
+        let relay = tokio::spawn(relay_tcp(relay_a, relay_b));
+
+        // App sends its request, then half-closes (like an HTTP client that
+        // is done writing). The peer reads to EOF, then responds.
+        app.write_all(b"request").await.unwrap();
+        app.shutdown().await.unwrap();
+
+        let mut buf = [0u8; 64];
+        let mut got = Vec::new();
+        loop {
+            let n = peer.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"request");
+
+        peer.write_all(b"response").await.unwrap();
+        peer.shutdown().await.unwrap();
+
+        // The app still receives the full response, then a clean EOF. With
+        // first-EOF-kills-both semantics this read got shutdown/reset, and
+        // apps reported it as ECONNRESET mid-response.
+        let mut resp = Vec::new();
+        loop {
+            let n = app.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            resp.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(resp, b"response");
+        relay.await.unwrap().unwrap();
     }
 
     #[test]
