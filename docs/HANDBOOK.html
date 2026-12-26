@@ -56,7 +56,7 @@
 <body>
 <div class="layout">
 <nav>
-  <div class="brand"><b>HaioBypass</b><span>Handbook &amp; Architecture · v3.4.0-9 beta</span></div>
+  <div class="brand"><b>HaioBypass</b><span>Handbook &amp; Architecture · v3.4.0-11 beta</span></div>
   <a href="#overview">1 · Overview</a>
   <a href="#quickstart">2 · Quick start</a>
   <a href="#usage">3 · Using the app</a>
@@ -296,7 +296,9 @@ launch, no manual proxy bridge.</p>
       <b>half-close</b>: EOF in one direction shuts down only that write half and the reverse
       direction keeps flowing, instead of cancelling both pumps and resetting the flow
       (commit <code>0d25eae</code> in the client repo; the server has had graceful half-close
-      since <code>554d991</code>).</li>
+      since <code>554d991</code>). Since v3.4.0-11 (<code>d192629</code>), a failed write in
+      the upload direction drains that reader instead of tearing down both pumps, so a
+      response already streaming back from the peer still reaches the app.</li>
 </ol>
 <h3>Loop avoidance (the subtle part)</h3>
 <table>
@@ -526,7 +528,7 @@ apps/sessions (OpenCode MCP SSEs, browsers). Before debugging clients, check
   <li><b>Release</b> (<code>.github/workflows/release.yml</code>) triggers only on tags <code>v*</code>: builds
       Linux + Win10/Win7 + macOS arm64/x64 (~19 assets) into a <b>draft</b> pre-release, then a publish job
       verifies asset-name collisions, uploads the signed updater manifest <code>latest.json</code> and flips it
-      public. Tags containing <code>-</code> (e.g. <code>v3.4.0-9</code>) ship as <b>prereleases</b> — never “latest”,
+      public. Tags containing <code>-</code> (e.g. <code>v3.4.0-11</code>) ship as <b>prereleases</b> — never “latest”,
       never auto-update stable installs.</li>
   <li><b>Version bump = 6 files:</b> <code>package.json</code>, <code>src-tauri/Cargo.toml</code>,
       <code>src-tauri/tauri.conf.json</code>, <code>src-tauri/tauri.win7.conf.json</code>, <code>Cargo.lock</code>,
@@ -636,7 +638,7 @@ cargo check -p haio-bypass --lib --target x86_64-pc-windows-gnu</code></pre>
 </ul>
 
 <footer>
-  HaioBypass handbook · client v3.4.0-9 beta · server: tahrim.haiocloud.com (trojan-gfw fork) ·
+  HaioBypass handbook · client v3.4.0-11 beta · server: tahrim.haiocloud.com (trojan-gfw fork) ·
   Generated 2026-12-26. Companion docs: README.md, CHANGELOG.md, docs/TUN-PLATFORMS.md,
   docs/HEADLESS.md, docs/PLATFORMS.md, TRANSPARENCY.md.
 </footer>
