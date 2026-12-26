@@ -729,7 +729,7 @@
               <p class="setup-desc" data-i18n="diagnosticsHint">If the app says connected but nothing opens, copy this report and send it to support.</p>
               <button class="btn primary sm" id="btnCopyDiagnostics" type="button" data-i18n="copyDiagnostics">Copy diagnostics report</button>
               <button class="btn ghost sm" id="btnRepairNetwork" type="button" data-i18n="networkRepair">Repair Windows networking (winnat)</button>
-              <small class="setup-desc" data-i18n="networkRepairHint">If you see error 10013 or a reserved port, run this as administrator.</small>
+              <small class="setup-desc network-repair-hint" data-i18n="networkRepairHint">If you see error 10013 or a reserved port, run this as administrator.</small>
               <div class="domain-check">
                 <input
                   type="text"
@@ -788,11 +788,11 @@
                   <button class="btn primary sm" id="perAppAdd" type="button" data-i18n="perAppAdd">
                     Add
                   </button>
+                  <button class="btn ghost sm" id="perAppRunningToggle" type="button" data-i18n="perAppFromRunning">
+                    Choose from running apps
+                  </button>
                 </div>
               </div>
-              <button class="btn ghost sm" id="perAppRunningToggle" type="button" data-i18n="perAppFromRunning">
-                Choose from running apps
-              </button>
               <div class="per-app-running hidden" id="perAppRunning">
                 <input
                   type="text"

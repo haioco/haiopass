@@ -575,7 +575,9 @@ function renderChrome() {
     return;
   }
   if (state.session.loggedIn) {
-    chipText.textContent = displayName() || t('hgAccount');
+    // Do not expose the user's full name in the header chip; show the generic
+    // account label while keeping the account panel (which shows full details).
+    chipText.textContent = t('hgAccount');
     dot.dataset.state = isShahkarVerified() ? 'on' : 'pending';
   } else {
     const guest = Boolean(window.appHasConfig);
