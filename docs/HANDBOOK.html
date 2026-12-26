@@ -292,7 +292,11 @@ launch, no manual proxy bridge.</p>
   <li>Per flow: router decides tunnel vs direct. Tunnel flows are <b>re-dialed</b> as fresh trojan
       connections to the gate; direct flows are dialed out the physical interface.</li>
   <li>Relays copy both directions concurrently and close only after <b>1800 s of inactivity</b>
-      (3600 s in gaming mode) — see §9.</li>
+      (3600 s in gaming mode) — see §9. Since v3.4.0-10 the client relay also propagates
+      <b>half-close</b>: EOF in one direction shuts down only that write half and the reverse
+      direction keeps flowing, instead of cancelling both pumps and resetting the flow
+      (commit <code>0d25eae</code> in the client repo; the server has had graceful half-close
+      since <code>554d991</code>).</li>
 </ol>
 <h3>Loop avoidance (the subtle part)</h3>
 <table>
