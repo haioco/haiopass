@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -296,8 +297,16 @@ async fn handle_connection(
         };
 
         let mut stream = stream;
+        let tunnel = router.should_proxy(&host);
+        tracing::debug!(
+            "Proxy CONNECT {}:{} route={} leftover={}B",
+            host,
+            port,
+            if tunnel { "tunnel" } else { "direct" },
+            head.leftover.len()
+        );
 
-        if router.should_proxy(&host) {
+        if tunnel {
             match dial_gate(&gate_config, &host, port).await {
                 Ok(remote) => {
                     relay_connect(
@@ -438,27 +447,63 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
+    let started = std::time::Instant::now();
     let activity = Notify::new();
-    let outcome: std::io::Result<()> = {
+    let up_bytes = Arc::new(AtomicU64::new(0));
+    let down_bytes = Arc::new(AtomicU64::new(0));
+    enum End {
+        Up(std::io::Result<()>),
+        Down(std::io::Result<()>),
+        Idle,
+    }
+    let end = {
         let (mut stream_read, mut stream_write) = tokio::io::split(&mut stream);
         let (mut remote_read, mut remote_write) = tokio::io::split(&mut remote);
-        let up = pump_copy(&mut stream_read, &mut remote_write, true, &activity);
-        let down = pump_copy(&mut remote_read, &mut stream_write, false, &activity);
+        let up = pump_copy(
+            &mut stream_read,
+            &mut remote_write,
+            true,
+            &activity,
+            up_bytes.clone(),
+        );
+        let down = pump_copy(
+            &mut remote_read,
+            &mut stream_write,
+            false,
+            &activity,
+            down_bytes.clone(),
+        );
         let watch = idle_watch_copy(&activity, idle);
         tokio::pin!(up, down, watch);
         tokio::select! {
-            res = &mut up => res,
-            res = &mut down => res,
-            _ = &mut watch => {
-                tracing::warn!("{} timed out after {:?} idle", label, idle);
-                Ok(())
-            }
+            res = &mut up => End::Up(res),
+            res = &mut down => End::Down(res),
+            _ = &mut watch => End::Idle,
         }
     };
+    let (ended_by, detail) = match &end {
+        End::Up(Ok(())) => ("local-eof", "client closed its side".to_string()),
+        End::Up(Err(e)) => ("local-error", format!("client->remote: {e}")),
+        End::Down(Ok(())) => ("remote-eof", "remote closed the session".to_string()),
+        End::Down(Err(e)) => ("remote-error", format!("remote->client: {e}")),
+        End::Idle => ("idle", format!("no data for {idle:?}")),
+    };
+    tracing::debug!(
+        "Proxy relay [{label}] {ended_by} after {:?}: up {} B, down {} B ({detail})",
+        started.elapsed(),
+        up_bytes.load(Ordering::Relaxed),
+        down_bytes.load(Ordering::Relaxed)
+    );
     let _ = stream.shutdown().await;
     let _ = remote.shutdown().await;
-    if let Err(e) = outcome {
-        tracing::warn!("{} stream error: {}", label, e);
+    match end {
+        End::Up(Err(e)) | End::Down(Err(e)) => {
+            tracing::warn!("{} stream error: {}", label, e);
+        }
+        End::Idle => {
+            tracing::warn!("{} timed out after {:?} idle", label, idle);
+        }
+        End::Up(Ok(())) | End::Down(Ok(())) => {}
     }
 }
 
@@ -467,6 +512,7 @@ async fn pump_copy<R, W>(
     mut writer: W,
     sent: bool,
     activity: &Notify,
+    counter: Arc<AtomicU64>,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -479,6 +525,7 @@ where
             return Ok(());
         }
         writer.write_all(&buf[..n]).await?;
+        counter.fetch_add(n as u64, Ordering::Relaxed);
         if sent {
             crate::traffic::add_sent(n as u64);
         } else {
@@ -816,12 +863,7 @@ mod tests {
         let (mut app_side, stream_end) = tokio::io::duplex(64 * 1024);
         let (mut remote_app, remote_end) = tokio::io::duplex(64 * 1024);
         let idle = Duration::from_millis(150);
-        let task = tokio::spawn(copy_streams_with_idle(
-            stream_end,
-            remote_end,
-            "test",
-            idle,
-        ));
+        let task = tokio::spawn(copy_streams_with_idle(stream_end, remote_end, "test", idle));
 
         // Total activity lasts longer than `idle`, but no single gap reaches
         // it: proves the timer resets instead of capping total duration.
@@ -835,10 +877,7 @@ mod tests {
             assert_eq!(got[0], i);
 
             remote_app.write_all(&[i + 10]).await.expect("remote write");
-            app_side
-                .read_exact(&mut got)
-                .await
-                .expect("app read");
+            app_side.read_exact(&mut got).await.expect("app read");
             assert_eq!(got[0], i + 10);
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
