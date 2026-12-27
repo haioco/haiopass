@@ -3,6 +3,12 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
+## 3.5.0-2 (beta)
+
+- **Proxy relay ECONNRESET fix:** the HTTP proxy relay is back on `copy_bidirectional` with an idle-only limit instead of a total session cap, and traffic metering is restored. Includes upstream's 3.4.0-10/3.4.0-11 relay fixes merged into the TUN relay.
+- **Close to tray:** closing the window now drops the Dock icon on macOS and the taskbar entry on Windows/Linux; reopening from the tray or a second launch restores it.
+- **macOS TUN fixes:** kernel-assigned utun unit, helper request IDs, scoped bypass routes, DNS takeover cleanup, and proxy/TUN relay diagnostics.
+
 ## 3.5.0-0 (beta) — Arena UI redesign
 
 - **Frameless macOS window:** decorations removed; the transparent window is clipped with the
