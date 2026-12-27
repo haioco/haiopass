@@ -853,11 +853,25 @@ async fn handle_dns_query(query: &[u8], peer_ip: IpAddr, ctx: &Ctx) -> Option<Ve
 // Relays
 // ---------------------------------------------------------------------------
 
+/// Outcome of one relay direction. A failed write only closes that
+/// direction; the opposite direction may still be delivering a response.
+enum PumpEnd {
+    Eof,
+    Source(std::io::Error),
+    Sink(std::io::Error),
+}
+
 /// Bidirectional TCP relay with an idle timeout (last activity wins), the
 /// same shape as the SOCKS5 relay. Both directions pump concurrently: the
 /// previous single `select!` loop awaited `write_all` inline in each arm, so
 /// a blocked upload stalled downloads (and vice versa) until the peer
 /// drained, which capped full-duplex throughput badly.
+///
+/// EOF and a failed upload write are half-closes, not teardowns: when one
+/// direction ends, its pump shuts down the peer's write half or drains the
+/// upload until EOF, and the reverse direction keeps pumping until it ends,
+/// errors, or the idle watch fires. Cancelling both directions truncated
+/// in-flight responses and surfaced at apps as ECONNRESET.
 #[cfg(test)]
 async fn relay_tcp<A, B>(a: A, b: B) -> std::io::Result<()>
 where
@@ -884,9 +898,6 @@ where
     let up_bytes = Arc::new(AtomicU64::new(0));
     let down_bytes = Arc::new(AtomicU64::new(0));
 
-    // Half-close aware (like copy_bidirectional): one side's EOF only FINs the
-    // other side's write half. Ending the session at the first EOF dropped
-    // in-flight request bodies and reset the app's socket (ECONNRESET).
     enum End {
         Done(std::io::Result<()>),
         Idle,
@@ -894,12 +905,51 @@ where
     let end = {
         let up = pump(a_read, b_write, true, &activity, up_bytes.clone());
         let down = pump(b_read, a_write, false, &activity, down_bytes.clone());
-        let both = async { tokio::try_join!(up, down).map(|_| ()) };
         let watch = idle_watch(&activity, idle);
-        tokio::pin!(both, watch);
-        tokio::select! {
-            res = &mut both => End::Done(res),
-            _ = &mut watch => End::Idle,
+        tokio::pin!(up, down, watch);
+        let mut up_done = false;
+        let mut down_done = false;
+        let mut outcome = Ok(());
+        let mut idle_hit = false;
+        while !up_done || !down_done {
+            tokio::select! {
+                res = &mut up, if !up_done => {
+                    match res {
+                        PumpEnd::Eof => up_done = true,
+                        // The remote write half is gone, but the response
+                        // direction can still be live. After pump() drains
+                        // the local upload, keep relaying the response.
+                        PumpEnd::Sink(e) => {
+                            if outcome.is_ok() {
+                                outcome = Err(e);
+                            }
+                            up_done = true;
+                        }
+                        PumpEnd::Source(e) => {
+                            outcome = Err(e);
+                            break;
+                        }
+                    }
+                }
+                res = &mut down, if !down_done => {
+                    match res {
+                        PumpEnd::Eof => down_done = true,
+                        PumpEnd::Source(e) | PumpEnd::Sink(e) => {
+                            outcome = Err(e);
+                            break;
+                        }
+                    }
+                }
+                _ = &mut watch => {
+                    idle_hit = true;
+                    break;
+                }
+            }
+        }
+        if idle_hit {
+            End::Idle
+        } else {
+            End::Done(outcome)
         }
     };
     if !label.is_empty() {
@@ -926,27 +976,47 @@ where
 }
 
 /// Copy one direction until EOF or error. On EOF the peer's write half is
-/// shut down so the opposite direction can finish. Every completed chunk
-/// posts an activity permit so the shared idle timer restarts.
+/// shut down so the opposite direction can finish; a failed write drains the
+/// rest of this direction so an in-flight response keeps flowing. Every
+/// completed chunk posts an activity permit so the shared idle timer restarts.
 async fn pump<R, W>(
     mut reader: R,
     mut writer: W,
     sent: bool,
     activity: &tokio::sync::Notify,
     counter: Arc<AtomicU64>,
-) -> std::io::Result<()>
+) -> PumpEnd
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut buf = vec![0u8; STREAM_BUF];
     loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
+        let n = match reader.read(&mut buf).await {
+            Ok(0) => {
+                // Half-close: no more data this way, but the reverse direction
+                // may still be active — tell the peer, don't tear the relay down.
+                let _ = writer.shutdown().await;
+                return PumpEnd::Eof;
+            }
+            Ok(n) => n,
+            Err(e) => return PumpEnd::Source(e),
+        };
+        if let Err(e) = writer.write_all(&buf[..n]).await {
             let _ = writer.shutdown().await;
-            return Ok(());
+            // The write half is gone (for example the remote reset its read
+            // side while a response is still streaming). Discard the rest of
+            // this direction until EOF/error so the app can finish uploading
+            // and the reverse pump can deliver the response, instead of
+            // tearing both sockets down. Drained bytes still count as
+            // activity so the idle watch doesn't fire during a drain.
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => return PumpEnd::Sink(e),
+                    Ok(_) => activity.notify_one(),
+                }
+            }
         }
-        writer.write_all(&buf[..n]).await?;
         counter.fetch_add(n as u64, Ordering::Relaxed);
         if sent {
             crate::traffic::add_sent(n as u64);
@@ -1801,6 +1871,120 @@ mod tests {
     fn idle_timeouts_allow_long_streaming_calls() {
         assert_eq!(IDLE_TIMEOUT, Duration::from_secs(1800));
         assert_eq!(GAMING_IDLE_TIMEOUT, Duration::from_secs(3600));
+    }
+
+    struct BrokenWrite<S>(S);
+
+    impl<S: AsyncRead + Unpin> AsyncRead for BrokenWrite<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: Unpin> AsyncWrite for BrokenWrite<S> {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "write side closed",
+            )))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_tcp_drains_upload_when_remote_write_side_closes() {
+        let (mut app, relay_a) = tokio::io::duplex(64);
+        let (relay_b, mut peer) = tokio::io::duplex(64);
+        let relay = tokio::spawn(relay_tcp(relay_a, BrokenWrite(relay_b)));
+
+        // The upload write side fails as soon as the relay forwards the
+        // request, while the peer still streams a response back.
+        app.write_all(b"request").await.unwrap();
+        peer.write_all(b"response").await.unwrap();
+        peer.shutdown().await.unwrap();
+
+        let mut buf = [0u8; 64];
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = app.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                resp.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .expect("response must survive an upload write failure");
+        assert_eq!(resp, b"response");
+
+        app.shutdown().await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay should end once the upload half closes")
+            .unwrap();
+        assert!(outcome.is_err(), "the failed upload is still reported");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_tcp_propagates_half_close_and_keeps_reverse_open() {
+        let (mut app, relay_a) = tokio::io::duplex(64);
+        let (relay_b, mut peer) = tokio::io::duplex(64);
+        let relay = tokio::spawn(relay_tcp(relay_a, relay_b));
+
+        // App sends its request, then half-closes (like an HTTP client that
+        // is done writing). The peer reads to EOF, then responds.
+        app.write_all(b"request").await.unwrap();
+        app.shutdown().await.unwrap();
+
+        let mut buf = [0u8; 64];
+        let mut got = Vec::new();
+        loop {
+            let n = peer.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"request");
+
+        peer.write_all(b"response").await.unwrap();
+        peer.shutdown().await.unwrap();
+
+        // The app still receives the full response, then a clean EOF. With
+        // first-EOF-kills-both semantics this read got shutdown/reset, and
+        // apps reported it as ECONNRESET mid-response.
+        let mut resp = Vec::new();
+        loop {
+            let n = app.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            resp.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(resp, b"response");
+        relay.await.unwrap().unwrap();
     }
 
     #[test]

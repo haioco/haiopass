@@ -453,8 +453,8 @@ where
     // in a plain `timeout` turned the limit into a *total* session cap, which
     // reset long model streams; the activity counter below keeps it an idle cap.
     let activity = Arc::new(Activity::new());
-    let mut stream = CountingStream::new(stream, activity.clone());
-    let mut remote = CountingStream::new(remote, activity.clone());
+    let mut stream = CountingStream::new(stream, activity.clone(), true);
+    let mut remote = CountingStream::new(remote, activity.clone(), false);
     let copy = tokio::io::copy_bidirectional_with_sizes(
         &mut stream,
         &mut remote,
@@ -525,11 +525,18 @@ impl Activity {
 struct CountingStream<T> {
     inner: T,
     activity: Arc<Activity>,
+    /// Directions whose reads count towards the traffic meter: the client
+    /// side's reads are upload (`sent`), the remote side's are download.
+    sent: bool,
 }
 
 impl<T> CountingStream<T> {
-    fn new(inner: T, activity: Arc<Activity>) -> Self {
-        Self { inner, activity }
+    fn new(inner: T, activity: Arc<Activity>, sent: bool) -> Self {
+        Self {
+            inner,
+            activity,
+            sent,
+        }
     }
 }
 
@@ -543,8 +550,14 @@ impl<T: AsyncRead + Unpin> AsyncRead for CountingStream<T> {
         let before = buf.filled().len();
         let res = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
         if let std::task::Poll::Ready(Ok(())) = res {
-            if buf.filled().len() > before {
+            let n = buf.filled().len() - before;
+            if n > 0 {
                 this.activity.bump();
+                if this.sent {
+                    crate::traffic::add_sent(n as u64);
+                } else {
+                    crate::traffic::add_recv(n as u64);
+                }
             }
         }
         res

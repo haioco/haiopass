@@ -56,7 +56,7 @@
 <body>
 <div class="layout">
 <nav>
-  <div class="brand"><b>HaioBypass</b><span>Handbook &amp; Architecture · v3.4.0-9 beta</span></div>
+  <div class="brand"><b>HaioBypass</b><span>Handbook &amp; Architecture · v3.4.0-11 beta</span></div>
   <a href="#overview">1 · Overview</a>
   <a href="#quickstart">2 · Quick start</a>
   <a href="#usage">3 · Using the app</a>
@@ -292,7 +292,13 @@ launch, no manual proxy bridge.</p>
   <li>Per flow: router decides tunnel vs direct. Tunnel flows are <b>re-dialed</b> as fresh trojan
       connections to the gate; direct flows are dialed out the physical interface.</li>
   <li>Relays copy both directions concurrently and close only after <b>1800 s of inactivity</b>
-      (3600 s in gaming mode) — see §9.</li>
+      (3600 s in gaming mode) — see §9. Since v3.4.0-10 the client relay also propagates
+      <b>half-close</b>: EOF in one direction shuts down only that write half and the reverse
+      direction keeps flowing, instead of cancelling both pumps and resetting the flow
+      (commit <code>0d25eae</code> in the client repo; the server has had graceful half-close
+      since <code>554d991</code>). Since v3.4.0-11 (<code>d192629</code>), a failed write in
+      the upload direction drains that reader instead of tearing down both pumps, so a
+      response already streaming back from the peer still reaches the app.</li>
 </ol>
 <h3>Loop avoidance (the subtle part)</h3>
 <table>
@@ -353,28 +359,63 @@ curl -x http://127.0.0.1:11032 https://gemini.google.com</code></pre>
 </ul>
 
 <h2 id="noghte">11 · Nogh­te server — trojan on tahrim.haiocloud.com</h2>
-<p>The gate is a <b>trojan-gfw 1.16.0 fork</b> (C++, local <code>noghte/</code> tree) running as systemd
-<code>trojan.service</code> on Ubuntu 24.04, listening on <code>0.0.0.0:443</code>. Clients speak TLS to it;
-valid trojan requests are proxied, everything else falls through to a camouflage web server
-(HTTP 521-style placeholder) — which is why probing <code>https://tahrim.haiocloud.com/</code> returns a
-web response instead of an error.</p>
-<h3>Fork additions vs upstream trojan</h3>
+<p>The gate is the <b>haioco/noghte-server fork of trojan-gfw 1.16.0</b> (C++), running as systemd
+<code>trojan.service</code> on Ubuntu 24.04.5 LTS (binary built in <code>ubuntu:22.04</code> for the
+Boost 1.74 ABI), listening on <code>0.0.0.0:443</code> with a Let's Encrypt ECDSA certificate. Clients
+speak TLS; a valid strict Trojan request is authenticated (MySQL user store, with a static fallback)
+and checked against the domain whitelist, then proxied. Everything else — a wrong password, malformed
+or non-Trojan probe, plain HTTP/1.1 or HTTP/2 preface — falls through to a <b>real static HaioCloud
+website</b> served by local nginx (<code>127.0.0.1:8080</code> HTTP/1.1, <code>127.0.0.1:8081</code>
+HTTP/2), so probing <code>https://tahrim.haiocloud.com/</code> returns a normal 200 page (not the old
+HTTP 521 placeholder). The active production binary at update is commit <code>554d991</code>,
+SHA256 <code>d6c8e3e1e4528a1aeb13dce6a4a6de93f6bc92e7fd3a17540fbdff5bdd7079c1</code> (1,150,032 bytes).</p>
+<h3>Hardening and fork additions vs upstream trojan</h3>
 <ul>
+  <li><b>Strict Trojan parser</b> — exactly 56 lowercase hex password chars + CRLF, valid command /
+      address / port, payload extracted after the request header; malformed or wrong-password requests
+      follow the camouflage path instead of dropping the connection.</li>
+  <li><b>Camouflage fallback</b> — auth failure/malformed request/HTTP/2 preface relays to nginx with
+      the original bytes; <code>http_only</code> mode caps the replay at 64 KiB, proxy mode is
+      unlimited. Warning is rate-limited to avoid log flooding.</li>
   <li><b>Domain whitelist for CONNECT</b> — <code>/etc/trojan/domains.txt</code>, re-read live per connection (§12).</li>
-  <li><b>Thread pool</b> — N <code>io_context</code>s (N = hardware concurrency), sessions round-robin; one shared
-      thread-safe SSL context; each session bound to a single io_context.</li>
+  <li><b>TLS</b> — TLS 1.2 minimum default, ECDSA cert, TLS 1.3 session tickets enabled in production
+      (<code>session_ticket: true</code>, <code>reuse_session: true</code>, verified <code>New</code> →
+      <code>Reused</code>); ALPN <code>["h2","http/1.1"]</code> maps HTTP/2 to nginx:8081 and HTTP/1.1
+      to nginx:8080. <b>device lock / mTLS is disabled</b> in production (<code>ssl.device_ca: ""</code>);
+      enabling it forces mTLS and disables tickets/session cache.</li>
+  <li><b>Relay performance and correctness</b> — kTLS hint, 16 KiB read buffers (TLS max record),
+      lazy 64 KiB UDP buffers, per-packet UDP logs only at <code>log_level: 0</code>, thread-safe logs,
+      bounded TLS session cache (8 sessions), batched MySQL usage recording (100 ms idle flush /
+      flush-before-auth / shutdown flush), precomputed UDP policy CIDR check with throttled token-bucket
+      cleanup, optional per-worker <code>SO_REUSEPORT</code> acceptors when <code>tcp.reuse_port</code>
+      is true (production is 1 vCPU so there is 1 acceptor), and <b>graceful half-close / lingering
+      drain</b> (commit <code>554d991</code>): destination EOF/error flushes pending writes, sends TLS
+      <code>close_notify</code>, then drains client uploads up to 15 s idle instead of closing with
+      unread data and causing a kernel RST.</li>
+  <li><b>Short TCP keepalive timers</b> (commit <code>5d184d0</code>, server main; pending production
+      deploy): when <code>tcp.keep_alive</code> is enabled, accepted and outbound sockets set
+      <code>TCP_KEEPIDLE</code> / <code>TCP_KEEPINTVL</code> / <code>TCP_KEEPCNT</code> from
+      <code>keep_alive_idle</code> (60 s), <code>keep_alive_interval</code> (15 s) and
+      <code>keep_alive_probes</code> (4) instead of relying on the 2-hour Linux defaults, keeping idle
+      TLS flows through the ~300 s middlebox timeout.</li>
+  <li><b>Group quota + multi-user sidecar</b> — <code>trojan-nodes/</code> sidecar + MySQL schema for
+      shared group quota; legacy NULL-group users unchanged. <code>trojan-db-guard</code> handles DB
+      container restarts (§Companion services).</li>
   <li>SQL injection fixes (prepared statements in MySQL auth), log memory-leak fix, snprintf overflow fix.</li>
-  <li>Alpine 3.18 Docker base for the container build; production binary built for Ubuntu 24.04 glibc (below).</li>
 </ul>
-<h3>Key files (server repo)</h3>
+<h3>Key files (server repo <code>haioco/noghte-server</code>)</h3>
 <table>
   <tr><th>File</th><th>Role</th></tr>
-  <tr><td><code>src/core/service.cpp</code></td><td>Thread pool, SSL setup, accept loop</td></tr>
-  <tr><td><code>src/core/authenticator.cpp</code></td><td>MySQL password auth (prepared statements)</td></tr>
-  <tr><td><code>src/session/serversession.cpp</code></td><td>Trojan protocol + domain whitelist enforcement</td></tr>
-  <tr><td><code>src/proto/socks5address.cpp</code></td><td>SOCKS5 address parsing</td></tr>
-  <tr><td><code>src/core/log.cpp</code></td><td>Logging via static facet (no per-line fflush)</td></tr>
-  <tr><td><code>Dockerfile</code></td><td>Alpine 3.18 container build</td></tr>
+  <tr><td><code>src/core/service.cpp</code></td><td>Thread pool, SSL context/options (kTLS), accept loop, optional reuseport acceptors, UDP socket</td></tr>
+  <tr><td><code>src/core/tcpkeepalive.h</code></td><td>SO_KEEPALIVE + TCP_KEEPIDLE/INTVL/CNT socket helper</td></tr>
+  <tr><td><code>src/core/authenticator.cpp</code></td><td>MySQL auth (prepared statements), group quota, batched usage flush</td></tr>
+  <tr><td><code>src/session/serversession.cpp</code></td><td>Trojan protocol, whitelist enforcement, camouflage fallback, UDP relay, graceful half-close</td></tr>
+  <tr><td><code>src/proto/trojanrequest.cpp</code></td><td>Strict Trojan request parser</td></tr>
+  <tr><td><code>src/core/udppolicy.cpp</code></td><td>UDP destination allowlist/denylist, per-user rate limit/session cap</td></tr>
+  <tr><td><code>src/ssl/sslsession.cpp</code></td><td>Thread-safe bounded client session cache (8 sessions)</td></tr>
+  <tr><td><code>src/core/log.cpp</code></td><td>Mutex-protected logging via static facet (no per-line fflush)</td></tr>
+  <tr><td><code>tests/</code></td><td>Unit tests + Linux smoke tests (ctest: <code>unit-authlogic</code>, <code>unit-proto</code>, <code>unit-udppolicy</code>, <code>LinuxSmokeTest-basic</code>, <code>-fake-client</code>, <code>-reuse-port</code>, <code>-early-close</code>, <code>-keepalive</code>; MySQL integration optional)</td></tr>
+  <tr><td><code>Dockerfile</code></td><td>Container build</td></tr>
 </table>
 <h3>Build (always ubuntu:22.04 for glibc/Boost ABI)</h3>
 <pre><code>docker run --rm -v "$PWD":/src:ro -v "$PWD/bin":/out ubuntu:22.04 bash -c "
@@ -391,18 +432,49 @@ image links Boost 1.83, which is missing on the server → instant <code>error w
 libraries</code> crash loop.</div>
 <h3>Deploy / rollback</h3>
 <ol>
-  <li>Backup: <code>ssh root@tahrim.haiocloud.com "cp -a /usr/bin/trojan /usr/bin/trojan.bak.$(date +%Y%m%d_%H%M%S)"</code></li>
-  <li>Stop first (never overwrite a running binary), upload to <code>/tmp</code>, verify sha256, install -m 755.</li>
+  <li>Backup: <code>ssh root@tahrim.haiocloud.com "cp -a /usr/bin/trojan /usr/bin/trojan.bak.$(date +%Y%m%d_%H%M%S)"</code>
+      (latest pre-554d991 backup: <code>/usr/bin/trojan.bak.20261226_082201</code>).</li>
+  <li>Stop first (never overwrite a running binary), upload to <code>/tmp</code>, verify sha256, run
+      <code>/tmp/trojan.new -t -c /etc/trojan/config.json</code>, then <code>install -m 755</code>.</li>
   <li>Start and verify: <code>systemctl reset-failed trojan; systemctl start trojan</code>, then check
-      <code>is-active</code>, <code>MainPID/NRestarts</code>, and journal for <code>thread pool size: N</code> with no
-      <code>core-dump</code> / <code>error while loading</code> lines (healthy signs: active, NRestarts=0).</li>
-  <li>Rollback: stop, install the <code>.bak.&lt;timestamp&gt;</code>, reset-failed, restart.</li>
+      <code>is-active</code>, <code>MainPID/NRestarts/ActiveEnterTimestamp</code>, sha256 of
+      <code>/usr/bin/trojan</code>, and journal for <code>thread pool size: N, acceptors: M</code> with no
+      <code>core-dump</code> / <code>error while loading</code> / fatal lines (healthy signs: active,
+      NRestarts=0).</li>
+  <li>Functional checks from the server:
+      <pre><code># HTTP/1.1 + HTTP/2 camouflage both return the decoy site (200, ~3945-byte index)
+curl -sk --http1.1 --resolve tahrim.haiocloud.com:443:127.0.0.1 -o /dev/null -w 'http1=%{http_code} size=%{size_download}\n' https://tahrim.haiocloud.com/
+curl -sk --http2   --resolve tahrim.haiocloud.com:443:127.0.0.1 -o /dev/null -w 'http2=%{http_code} size=%{size_download}\n' https://tahrim.haiocloud.com/
+# Real CA verification on the public SNI + TLS 1.3 ticket reuse (New then Reused)
+curl -sS -o /dev/null -w '%{http_code}\n' https://tahrim.haiocloud.com/
+openssl s_client -connect 127.0.0.1:443 -servername tahrim.haiocloud.com -tls1_3 -sess_out /tmp/t.pem </dev/null | grep -E 'Protocol|Cipher|Verify return'
+openssl s_client -connect 127.0.0.1:443 -servername tahrim.haiocloud.com -tls1_3 -sess_in /tmp/t.pem </dev/null | grep -E 'Reused|New'
+ss -tn state established '( sport = :443 )' | tail -n +2 | wc -l</code></pre></li>
+  <li>Rollback: stop, install the <code>.bak.&lt;timestamp&gt;</code>, reset-failed, restart, re-run the
+      checks above.</li>
 </ol>
 <h3>Config notes (<code>/etc/trojan/config.json</code> — contains secrets, never dump)</h3>
 <ul>
-  <li><code>log_level: 2</code> in production (errors only; <code>1</code> = INFO shows auth/connections in journal).</li>
-  <li><code>remote_addr</code> must be a live HTTP site (camouflage target). <code>mysql.enabled: true</code> (needs
-      <code>libmariadb3</code> on the server).</li>
+  <li><code>log_level: 2</code> in production (WARN/ERROR only; <code>1</code> = INFO shows
+      disconnect/bytes lines, <code>0</code> adds per-packet ALL logs).</li>
+  <li><b>Camouflage:</b> <code>remote_addr: "127.0.0.1"</code>, <code>remote_port: 8080</code>, and
+      <code>"camouflage": {"mode": "http_only", "max_bytes": 65536}</code>. The decoy site root is
+      <code>/var/www/tahrim-decoy</code>; nginx site <code>/etc/nginx/sites-available/tahrim-decoy</code>
+      binds loopback-only 127.0.0.1:8080 (HTTP/1.1) and 127.0.0.1:8081 (HTTP/2). Keep port 80 closed for
+      certbot standalone renewal. <code>ssl.alpn: ["h2","http/1.1"]</code> with
+      <code>alpn_port_override: {"h2": 8081}</code> routes HTTP/2 probes to the HTTP/2 listener.</li>
+  <li><b>TLS:</b> <code>session_ticket: true</code>, <code>reuse_session: true</code>,
+      <code>session_timeout: 600</code>, minimum TLS 1.2 default. <code>ssl.device_ca: ""</code> in
+      production: all 1164 DB users had <code>device_lock=0</code> and mTLS/tickets-off was breaking
+      clients; do <b>not</b> set <code>device_lock=1</code> while <code>device_ca</code> is empty.</li>
+  <li><code>tcp.keep_alive: true</code> with commit <code>5d184d0</code> applies
+      <code>TCP_KEEPIDLE</code>/<code>TCP_KEEPINTVL</code>/<code>TCP_KEEPCNT</code> via
+      <code>tcp.keep_alive_idle</code> (default 60 s), <code>keep_alive_interval</code> (15 s) and
+      <code>keep_alive_probes</code> (4). Without these timers Linux defaults (7200 s idle / 75 s
+      interval / 9 probes) are longer than the ~300 s middlebox idle reset; see §14 for the diagnosis.
+      The running production binary <code>d6c8e3e1</code> (<code>554d991</code>) predates the keepalive
+      commit until the next deploy. <code>reuse_port: true</code> is effective only with more than one
+      CPU (one acceptor per worker); production is 1 vCPU/<code>reuse_port: false</code>.</li>
   <li>Only the domain whitelist reloads live. <b>Any other config change needs
       <code>systemctl restart trojan</code></b> (cert/key reload on signal is the sole exception) — and a
       restart drops every connected user, so schedule it.</li>
@@ -456,7 +528,7 @@ apps/sessions (OpenCode MCP SSEs, browsers). Before debugging clients, check
   <li><b>Release</b> (<code>.github/workflows/release.yml</code>) triggers only on tags <code>v*</code>: builds
       Linux + Win10/Win7 + macOS arm64/x64 (~19 assets) into a <b>draft</b> pre-release, then a publish job
       verifies asset-name collisions, uploads the signed updater manifest <code>latest.json</code> and flips it
-      public. Tags containing <code>-</code> (e.g. <code>v3.4.0-9</code>) ship as <b>prereleases</b> — never “latest”,
+      public. Tags containing <code>-</code> (e.g. <code>v3.4.0-11</code>) ship as <b>prereleases</b> — never “latest”,
       never auto-update stable installs.</li>
   <li><b>Version bump = 6 files:</b> <code>package.json</code>, <code>src-tauri/Cargo.toml</code>,
       <code>src-tauri/tauri.conf.json</code>, <code>src-tauri/tauri.win7.conf.json</code>, <code>Cargo.lock</code>,
@@ -486,15 +558,38 @@ apps/sessions (OpenCode MCP SSEs, browsers). Before debugging clients, check
       check <code>trojan-db-guard</code> behaviour instead.</li>
   <li><b>Bursts / parallel sessions:</b> many new connections at once (parallel OpenCode sessions) used to
       exhaust the short dial retry. Current build smooths dials (8 in flight) and retries for 30 s — if
-      resets persist, capture flags on both interfaces around the exact error minute:
-      <code>tcpdump -i wlp1s0 -nn 'host &lt;gate-ip&gt;' and '(tcp[tcpflags] &amp; (tcp-syn|tcp-rst|tcp-fin) != 0)'</code>
-      plus the TUN interface. SYN-stage RSTs from the gate = burst/refusal; RST clusters on established
-      flows at :00–:01 = pooled expiries or a restart; graceful FIN after ~60 s idle with no request =
-      far server.</li>
+      resets persist, capture flags on both interfaces around the exact error time:
+      <code>tcpdump -i wlp1s0 -nn -tttt 'host &lt;gate-ip&gt; and tcp[tcpflags] &amp; (tcp-syn|tcp-fin|tcp-rst) != 0'</code>
+      plus <code>tcpdump -i haio0 -nn -tttt 'tcp[tcpflags] &amp; (tcp-syn|tcp-fin|tcp-rst) != 0'</code>.
+      Read packet direction carefully (source <code>172.86.107.142:443</code> = gate, ephemeral port =
+      client): a SYN-stage RST from the gate is a burst/refusal; a server FIN followed by client
+      FIN+data is the normal graceful close path; <b>RST from the gate itself</b> on an idle established
+      flow is different from a client-side RST. Known signature: outer connections that were completely
+      idle get a gate-IP RST <b>~302–306 s after their SYN</b> (no FIN/close_notify first) — separate
+      from the 1800 s client relay timeout and from server-process timers. A direct raw TCP test to
+      the gate IP on a non-standard port reproduced the reset at ~300.7 s with no trojan or tunnel
+      involved (both endpoints saw ECONNRESET), proving an in-path stateful middlebox/firewall idle
+      timeout; adding server-side TCP keepalive 60/15/4 kept the same connection alive &gt;370 s while
+      the no-keepalive control reset at 304 s. Server commit <code>5d184d0</code> sets these short
+      keepalive timers on accepted and outbound sockets; after deploying that build idle tunnel flows
+      should no longer hit the 5-minute reset. The 30 s client health probe explains isolated
+      client-side RST pairs.</li>
+  <li><b>Check whether the tunnel was reconfigured or disabled:</b> look at
+      <code>~/.haiobypass/state.json</code> (<code>enabled</code>, mode, gate) and <code>ip route</code>
+      / <code>ip addr show haio0</code>. Waves of MCP/SSE <code>ECONNRESET</code> across several servers
+      right after tunnel start/stop/switch are client lifecycle events (tunnel config clear/set), not a
+      gate failure; once the tunnel stays up, those stop. No <code>haio0</code> and default route via the
+      physical NIC means Tunnel mode is off — the gate is not even in the path.</li>
   <li><b>MCP/SSE notices vs model calls:</b> simultaneous SSE transport errors across <i>all</i> MCP servers
-      point to a shared-leg event (tunnel switch, gate restart), not to one provider. A single
-      <code>Failed to drain Session</code> with “timed out waiting for response headers” points at the
-      provider path instead.</li>
+      point to a shared-leg event (tunnel switch, gate restart), not to one provider. A persisted
+      <code>Failed to drain Session</code> / <code>provider.transport ECONNRESET</code> on a model call
+      while the tunnel is up can happen when the upstream closes/responds while the client still has
+      request-body bytes in flight: the gate finishes its TLS <code>close_notify</code> and drains the
+      remaining upload (logged at INFO as graceful close). Check the exact app error timestamp against
+      the capture: connections 17–19 s old ending in a clean server FIN at that second are this pattern,
+      not the 5-minute idle RST. Also check <code>opencode.log</code> for
+      <code>Failed to drain Session</code> and the SQLite <code>session_message</code> data field for
+      persisted provider errors vs transient retries (successful retries are not persisted).</li>
 </ol>
 <h3>Other common items</h3>
 <table>
@@ -543,8 +638,8 @@ cargo check -p haio-bypass --lib --target x86_64-pc-windows-gnu</code></pre>
 </ul>
 
 <footer>
-  HaioBypass handbook · client v3.4.0-9 beta · server: tahrim.haiocloud.com (trojan-gfw fork) ·
-  Generated 2026-12-25. Companion docs: README.md, CHANGELOG.md, docs/TUN-PLATFORMS.md,
+  HaioBypass handbook · client v3.4.0-11 beta · server: tahrim.haiocloud.com (trojan-gfw fork) ·
+  Generated 2026-12-26. Companion docs: README.md, CHANGELOG.md, docs/TUN-PLATFORMS.md,
   docs/HEADLESS.md, docs/PLATFORMS.md, TRANSPARENCY.md.
 </footer>
 </main>
