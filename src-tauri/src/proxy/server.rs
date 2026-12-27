@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -442,109 +441,146 @@ where
     copy_streams_with_idle(stream, remote, label, idle_timeout()).await;
 }
 
-async fn copy_streams_with_idle<S, U>(mut stream: S, mut remote: U, label: &str, idle: Duration)
+async fn copy_streams_with_idle<S, U>(stream: S, remote: U, label: &str, idle: Duration)
 where
     S: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
     let started = std::time::Instant::now();
-    let activity = Notify::new();
-    let up_bytes = Arc::new(AtomicU64::new(0));
-    let down_bytes = Arc::new(AtomicU64::new(0));
-    // Half-close aware (like copy_bidirectional): one side's EOF only shuts
-    // down the other side's write half; the session ends when both directions
-    // are done, on an error, or on idle. Dropping the upload on the first EOF
-    // closed the socket with unread request body, which the app saw as ECONNRESET.
-    enum End {
-        Done,
-        Err(std::io::Error),
-        Idle,
-    }
-    let end = {
-        let (mut stream_read, mut stream_write) = tokio::io::split(&mut stream);
-        let (mut remote_read, mut remote_write) = tokio::io::split(&mut remote);
-        let up = pump_copy(
-            &mut stream_read,
-            &mut remote_write,
-            true,
-            &activity,
-            up_bytes.clone(),
-        );
-        let down = pump_copy(
-            &mut remote_read,
-            &mut stream_write,
-            false,
-            &activity,
-            down_bytes.clone(),
-        );
-        let both = async { tokio::try_join!(up, down).map(|_| ()) };
-        let watch = idle_watch_copy(&activity, idle);
-        tokio::pin!(both, watch);
-        tokio::select! {
-            res = &mut both => match res {
-                Ok(()) => End::Done,
-                Err(e) => End::Err(e),
-            },
-            _ = &mut watch => End::Idle,
-        }
-    };
-    let detail = match &end {
-        End::Done => "both directions closed".to_string(),
-        End::Err(e) => format!("error: {e}"),
-        End::Idle => format!("no data for {idle:?}"),
-    };
-    tracing::debug!(
-        "Proxy relay [{label}] after {:?}: up {} B, down {} B ({detail})",
-        started.elapsed(),
-        up_bytes.load(Ordering::Relaxed),
-        down_bytes.load(Ordering::Relaxed)
+    // The copy itself is tokio's `copy_bidirectional` — the primitive 3.3.3
+    // used and the one OpenCode's large uploads need: it is half-close aware,
+    // so one side closing never drops an in-flight request body. Wrapping it
+    // in a plain `timeout` turned the limit into a *total* session cap, which
+    // reset long model streams; the activity counter below keeps it an idle cap.
+    let activity = Arc::new(Activity::new());
+    let mut stream = CountingStream::new(stream, activity.clone());
+    let mut remote = CountingStream::new(remote, activity.clone());
+    let copy = tokio::io::copy_bidirectional_with_sizes(
+        &mut stream,
+        &mut remote,
+        STREAM_BUFFER_SIZE,
+        STREAM_BUFFER_SIZE,
     );
-    let _ = stream.shutdown().await;
-    let _ = remote.shutdown().await;
-    match end {
-        End::Err(e) => tracing::warn!("{} stream error: {}", label, e),
-        End::Idle => tracing::warn!("{} timed out after {:?} idle", label, idle),
-        End::Done => {}
-    }
-}
+    tokio::pin!(copy);
 
-async fn pump_copy<R, W>(
-    mut reader: R,
-    mut writer: W,
-    sent: bool,
-    activity: &Notify,
-    counter: Arc<AtomicU64>,
-) -> std::io::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; STREAM_BUFFER_SIZE];
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            let _ = writer.shutdown().await;
-            return Ok(());
-        }
-        writer.write_all(&buf[..n]).await?;
-        counter.fetch_add(n as u64, Ordering::Relaxed);
-        if sent {
-            crate::traffic::add_sent(n as u64);
-        } else {
-            crate::traffic::add_recv(n as u64);
-        }
-        activity.notify_one();
+    enum End {
+        Copied(u64, u64),
+        Idle,
+        Error(std::io::Error),
     }
-}
-
-async fn idle_watch_copy(activity: &Notify, idle: Duration) {
-    loop {
-        let sleep = tokio::time::sleep(idle);
-        tokio::pin!(sleep);
+    let end = loop {
+        let remaining = idle.saturating_sub(activity.idle_for());
         tokio::select! {
-            _ = &mut sleep => return,
-            _ = activity.notified() => {}
+            res = &mut copy => break match res {
+                Ok((up, down)) => End::Copied(up, down),
+                Err(e) => End::Error(e),
+            },
+            _ = tokio::time::sleep(remaining) => {
+                if activity.idle_for() >= idle {
+                    break End::Idle;
+                }
+                // Data moved while we slept; loop to recompute the deadline.
+            }
         }
+    };
+
+    match end {
+        End::Copied(up, down) => tracing::debug!(
+            "Proxy relay [{label}] after {:?}: up {up} B, down {down} B (both directions closed)",
+            started.elapsed()
+        ),
+        End::Idle => tracing::warn!("{} timed out after {:?} idle", label, idle),
+        End::Error(e) => {
+            tracing::warn!("{} stream error after {:?}: {}", label, started.elapsed(), e)
+        }
+    }
+}
+
+/// Last time either relay direction moved a chunk.
+struct Activity {
+    last: std::sync::Mutex<std::time::Instant>,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            last: std::sync::Mutex::new(std::time::Instant::now()),
+        }
+    }
+}
+
+impl Activity {
+    fn idle_for(&self) -> Duration {
+        let last = *self.last.lock().unwrap_or_else(|p| p.into_inner());
+        last.elapsed()
+    }
+
+    fn bump(&self) {
+        *self.last.lock().unwrap_or_else(|p| p.into_inner()) = std::time::Instant::now();
+    }
+}
+
+/// Wraps one relay side and records the time of every successful read and
+/// write so the idle timer measures silence, not total session duration.
+struct CountingStream<T> {
+    inner: T,
+    activity: Arc<Activity>,
+}
+
+impl<T> CountingStream<T> {
+    fn new(inner: T, activity: Arc<Activity>) -> Self {
+        Self { inner, activity }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for CountingStream<T> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let res = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = res {
+            if buf.filled().len() > before {
+                this.activity.bump();
+            }
+        }
+        res
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for CountingStream<T> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let res = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = res {
+            if n > 0 {
+                this.activity.bump();
+            }
+        }
+        res
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        std::pin::Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -856,6 +892,47 @@ mod tests {
         assert!(!forwarded.to_ascii_lowercase().contains("proxy-connection"));
 
         proxy.stop().await.expect("proxy stop");
+    }
+
+    /// A stream that keeps moving data must outlive `idle` by a wide margin
+    /// and close only once it actually goes quiet. This is the regression
+    /// guard for the 3.5 relay that capped the whole session at `idle`.
+    #[tokio::test]
+    async fn relay_does_not_cut_an_active_stream_at_the_idle_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut app_side, stream_end) = tokio::io::duplex(64 * 1024);
+        let (mut remote_app, remote_end) = tokio::io::duplex(64 * 1024);
+        let idle = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let task = tokio::spawn(copy_streams_with_idle(stream_end, remote_end, "test", idle));
+
+        // Pump for ~600ms (3x the idle limit) without any gap near `idle`.
+        let mut got = [0u8; 1];
+        for i in 0..12u8 {
+            app_side.write_all(&[i]).await.expect("app write");
+            tokio::time::timeout(Duration::from_secs(1), remote_app.read_exact(&mut got))
+                .await
+                .expect("remote read timed out")
+                .expect("remote read");
+            assert_eq!(got[0], i);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !task.is_finished(),
+                "relay ended after {:?} while still active",
+                started.elapsed()
+            );
+        }
+
+        // Now go silent: the relay must close on its own.
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("relay did not close after going idle")
+            .expect("relay task panicked");
+        assert!(
+            started.elapsed() >= idle,
+            "relay closed before the idle limit"
+        );
     }
 
     #[tokio::test]
