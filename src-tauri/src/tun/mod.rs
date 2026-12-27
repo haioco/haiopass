@@ -200,11 +200,7 @@ fn resolve_dest(peer: SocketAddr, pool: &FakeIpPool, router: &DomainRouter) -> O
 /// 127.0.0.53 stub — is forwarded to as addressed: our marked socket
 /// reaches it without entering the TUN again.
 fn upstream_for(peer_ip: IpAddr, fallback: Option<Ipv4Addr>) -> Ipv4Addr {
-    let unusable = |ip: Ipv4Addr| {
-        is_fake_ip(ip)
-            || ip == TUN_DNS_ADDR
-            || ip.is_unspecified()
-    };
+    let unusable = |ip: Ipv4Addr| is_fake_ip(ip) || ip == TUN_DNS_ADDR || ip.is_unspecified();
     match peer_ip {
         IpAddr::V4(ip) if !unusable(ip) => ip,
         _ => fallback
@@ -290,7 +286,9 @@ fn marked_tcp_connect_blocking(addr: SocketAddr) -> std::io::Result<std::net::Tc
     };
     if rc != 0 {
         let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::WouldBlock && err.raw_os_error() != Some(libc::EINPROGRESS) {
+        if err.kind() != std::io::ErrorKind::WouldBlock
+            && err.raw_os_error() != Some(libc::EINPROGRESS)
+        {
             return Err(close_on_err(err));
         }
         // Wait for the connect to complete (or time out).
@@ -346,8 +344,8 @@ fn marked_tcp_connect_blocking(addr: SocketAddr) -> std::io::Result<std::net::Tc
     use windows_sys::Win32::Networking::WinSock::{
         closesocket, connect, getsockopt, ioctlsocket, socket, WSAPoll, WSAStartup, ADDRESS_FAMILY,
         AF_INET, FIONBIO, IN_ADDR, IN_ADDR_0, IPPROTO_TCP, POLLWRNORM, SOCKADDR, SOCKADDR_IN,
-        SOCK_STREAM, SO_ERROR, SOL_SOCKET, WSADATA, WSAPOLLFD, WSAEWOULDBLOCK, WSAEINPROGRESS,
-        SOCKET,
+        SOCKET, SOCK_STREAM, SOL_SOCKET, SO_ERROR, WSADATA, WSAEINPROGRESS, WSAEWOULDBLOCK,
+        WSAPOLLFD,
     };
     let IpAddr::V4(ip) = addr.ip() else {
         return Err(std::io::Error::new(
@@ -436,7 +434,10 @@ async fn marked_tcp_connect(addr: SocketAddr) -> std::io::Result<TcpStream> {
     {
         let joined = tokio::task::spawn_blocking(move || marked_tcp_connect_blocking(addr)).await;
         let std_stream = joined.map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::Other, format!("connect task failed: {e}"))
+            std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("connect task failed: {e}"),
+            )
         })??;
         TcpStream::from_std(std_stream)
     }
@@ -620,7 +621,10 @@ async fn resolve_real_ipv4(host: &str, port: u16, ctx: &Ctx) -> Option<SocketAdd
     let query = build_dns_query(host, dns_query_id());
     sock.send(&query).await.ok()?;
     let mut buf = vec![0u8; UDP_BUF];
-    let n = tokio::time::timeout(DNS_TIMEOUT, sock.recv(&mut buf)).await.ok()?.ok()?;
+    let n = tokio::time::timeout(DNS_TIMEOUT, sock.recv(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
     for ip in dns::parse_a_records(&buf[..n]) {
         ctx.pool.learn_real(host, ip);
         return Some(SocketAddr::new(IpAddr::V4(ip), port));
@@ -783,7 +787,12 @@ async fn handle_dns_query(query: &[u8], peer_ip: IpAddr, ctx: &Ctx) -> Option<Ve
         match q.qtype {
             dns::QTYPE_A => {
                 let fake = ctx.pool.alloc(&q.qname);
-                tracing::debug!("TUN DNS {} A -> fake {} (client {})", q.qname, fake, peer_ip);
+                tracing::debug!(
+                    "TUN DNS {} A -> fake {} (client {})",
+                    q.qname,
+                    fake,
+                    peer_ip
+                );
                 return Some(dns::build_a_response(query, &q, &[fake]));
             }
             dns::QTYPE_AAAA => {
@@ -875,28 +884,28 @@ where
     let up_bytes = Arc::new(AtomicU64::new(0));
     let down_bytes = Arc::new(AtomicU64::new(0));
 
+    // Half-close aware (like copy_bidirectional): one side's EOF only FINs the
+    // other side's write half. Ending the session at the first EOF dropped
+    // in-flight request bodies and reset the app's socket (ECONNRESET).
     enum End {
-        Up(std::io::Result<()>),
-        Down(std::io::Result<()>),
+        Done(std::io::Result<()>),
         Idle,
     }
     let end = {
         let up = pump(a_read, b_write, true, &activity, up_bytes.clone());
         let down = pump(b_read, a_write, false, &activity, down_bytes.clone());
+        let both = async { tokio::try_join!(up, down).map(|_| ()) };
         let watch = idle_watch(&activity, idle);
-        tokio::pin!(up, down, watch);
+        tokio::pin!(both, watch);
         tokio::select! {
-            res = &mut up => End::Up(res),
-            res = &mut down => End::Down(res),
+            res = &mut both => End::Done(res),
             _ = &mut watch => End::Idle,
         }
     };
     if !label.is_empty() {
         let (ended_by, detail) = match &end {
-            End::Up(Ok(())) => ("local-eof", "app closed its side".to_string()),
-            End::Up(Err(e)) => ("local-error", format!("app->remote: {e}")),
-            End::Down(Ok(())) => ("remote-eof", "remote closed the session".to_string()),
-            End::Down(Err(e)) => ("remote-error", format!("remote->app: {e}")),
+            End::Done(Ok(())) => ("eof", "both directions closed".to_string()),
+            End::Done(Err(e)) => ("error", format!("{e}")),
             End::Idle => ("idle", format!("no data for {idle:?}")),
         };
         tracing::debug!(
@@ -911,13 +920,14 @@ where
     let _ = a.shutdown().await;
     let _ = b.shutdown().await;
     match end {
-        End::Up(res) | End::Down(res) => res,
+        End::Done(res) => res,
         End::Idle => Ok(()),
     }
 }
 
-/// Copy one direction until EOF or error. Every completed chunk posts an
-/// activity permit so the shared idle timer restarts.
+/// Copy one direction until EOF or error. On EOF the peer's write half is
+/// shut down so the opposite direction can finish. Every completed chunk
+/// posts an activity permit so the shared idle timer restarts.
 async fn pump<R, W>(
     mut reader: R,
     mut writer: W,
@@ -933,6 +943,7 @@ where
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
+            let _ = writer.shutdown().await;
             return Ok(());
         }
         writer.write_all(&buf[..n]).await?;
@@ -1140,7 +1151,10 @@ async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
                 .await
             }
             Err(e) => {
-                throttled_debug(format_args!("TUN TCP {} -> gate {}:{}: {}", peer, host, port, e));
+                throttled_debug(format_args!(
+                    "TUN TCP {} -> gate {}:{}: {}",
+                    peer, host, port, e
+                ));
                 return;
             }
         },
@@ -1452,9 +1466,7 @@ fn icmp_checksum(data: &[u8]) -> u16 {
 
 fn ipstack_config() -> ipstack::IpStackConfig {
     let mut config = ipstack::IpStackConfig::default();
-    config
-        .mtu(1500)
-        .expect("1500 is a valid MTU");
+    config.mtu(1500).expect("1500 is a valid MTU");
     // Keep ipstack on raw IP packets. The macOS utun's 4-byte address-family
     // header is already stripped/prepended by the tun crate's posix reader
     // and writer when PlatformConfig::packet_information is enabled, so
@@ -1487,7 +1499,12 @@ fn ipstack_config() -> ipstack::IpStackConfig {
 
 /// Run the accept loop over any AsyncRead+AsyncWrite device — the real TUN
 /// device in production, a tokio duplex pair in tests.
-fn spawn_engine<D>(device: D, ctx: Ctx, stop_flag: Arc<AtomicBool>, stop: Arc<Notify>) -> JoinHandle<()>
+fn spawn_engine<D>(
+    device: D,
+    ctx: Ctx,
+    stop_flag: Arc<AtomicBool>,
+    stop: Arc<Notify>,
+) -> JoinHandle<()>
 where
     D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1777,10 +1794,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     fn router() -> Arc<DomainRouter> {
-        Arc::new(DomainRouter::new(
-            vec!["google.com".to_string()],
-            vec![],
-        ))
+        Arc::new(DomainRouter::new(vec!["google.com".to_string()], vec![]))
     }
 
     #[test]
@@ -1828,7 +1842,10 @@ mod tests {
             Some(Dest::Tunnel("www.google.com".to_string()))
         );
         let plain: SocketAddr = (Ipv4Addr::new(93, 184, 216, 34), 80).into();
-        assert_eq!(resolve_dest(plain, &pool, &router()), Some(Dest::DirectAddr(plain)));
+        assert_eq!(
+            resolve_dest(plain, &pool, &router()),
+            Some(Dest::DirectAddr(plain))
+        );
     }
 
     #[test]
@@ -1875,9 +1892,9 @@ mod tests {
 
     #[tokio::test]
     async fn gate_dial_retries_transient_failures() {
-        use std::sync::atomic::AtomicUsize;
         use crate::config::GateConfig;
         use crate::gate::manager::SharedGateConfig;
+        use std::sync::atomic::AtomicUsize;
 
         let gate: SharedGateConfig = Arc::new(tokio::sync::RwLock::new(Some(GateConfig {
             password: "pw".to_string(),
@@ -2052,7 +2069,11 @@ mod tests {
         assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1, "ANCOUNT");
         let answers = dns::parse_a_records(&resp);
         assert_eq!(answers.len(), 1);
-        assert!(is_fake_ip(answers[0]), "answer must be a fake IP: {:?}", answers[0]);
+        assert!(
+            is_fake_ip(answers[0]),
+            "answer must be a fake IP: {:?}",
+            answers[0]
+        );
 
         // AAAA for the same name → empty NOERROR (forces IPv4 fallback).
         let query6 = dns_query("www.google.com", dns::QTYPE_AAAA);
@@ -2063,7 +2084,11 @@ mod tests {
         let resp6 = read_udp_payload(&mut app_side, Duration::from_secs(3))
             .await
             .expect("dns response6");
-        assert_eq!(u16::from_be_bytes([resp6[6], resp6[7]]), 0, "ANCOUNT must be 0");
+        assert_eq!(
+            u16::from_be_bytes([resp6[6], resp6[7]]),
+            0,
+            "ANCOUNT must be 0"
+        );
 
         stop_flag.store(true, Ordering::Relaxed);
         stop.notify_waiters();

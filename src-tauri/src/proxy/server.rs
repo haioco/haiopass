@@ -451,9 +451,13 @@ where
     let activity = Notify::new();
     let up_bytes = Arc::new(AtomicU64::new(0));
     let down_bytes = Arc::new(AtomicU64::new(0));
+    // Half-close aware (like copy_bidirectional): one side's EOF only shuts
+    // down the other side's write half; the session ends when both directions
+    // are done, on an error, or on idle. Dropping the upload on the first EOF
+    // closed the socket with unread request body, which the app saw as ECONNRESET.
     enum End {
-        Up(std::io::Result<()>),
-        Down(std::io::Result<()>),
+        Done,
+        Err(std::io::Error),
         Idle,
     }
     let end = {
@@ -473,23 +477,24 @@ where
             &activity,
             down_bytes.clone(),
         );
+        let both = async { tokio::try_join!(up, down).map(|_| ()) };
         let watch = idle_watch_copy(&activity, idle);
-        tokio::pin!(up, down, watch);
+        tokio::pin!(both, watch);
         tokio::select! {
-            res = &mut up => End::Up(res),
-            res = &mut down => End::Down(res),
+            res = &mut both => match res {
+                Ok(()) => End::Done,
+                Err(e) => End::Err(e),
+            },
             _ = &mut watch => End::Idle,
         }
     };
-    let (ended_by, detail) = match &end {
-        End::Up(Ok(())) => ("local-eof", "client closed its side".to_string()),
-        End::Up(Err(e)) => ("local-error", format!("client->remote: {e}")),
-        End::Down(Ok(())) => ("remote-eof", "remote closed the session".to_string()),
-        End::Down(Err(e)) => ("remote-error", format!("remote->client: {e}")),
-        End::Idle => ("idle", format!("no data for {idle:?}")),
+    let detail = match &end {
+        End::Done => "both directions closed".to_string(),
+        End::Err(e) => format!("error: {e}"),
+        End::Idle => format!("no data for {idle:?}"),
     };
     tracing::debug!(
-        "Proxy relay [{label}] {ended_by} after {:?}: up {} B, down {} B ({detail})",
+        "Proxy relay [{label}] after {:?}: up {} B, down {} B ({detail})",
         started.elapsed(),
         up_bytes.load(Ordering::Relaxed),
         down_bytes.load(Ordering::Relaxed)
@@ -497,13 +502,9 @@ where
     let _ = stream.shutdown().await;
     let _ = remote.shutdown().await;
     match end {
-        End::Up(Err(e)) | End::Down(Err(e)) => {
-            tracing::warn!("{} stream error: {}", label, e);
-        }
-        End::Idle => {
-            tracing::warn!("{} timed out after {:?} idle", label, idle);
-        }
-        End::Up(Ok(())) | End::Down(Ok(())) => {}
+        End::Err(e) => tracing::warn!("{} stream error: {}", label, e),
+        End::Idle => tracing::warn!("{} timed out after {:?} idle", label, idle),
+        End::Done => {}
     }
 }
 
@@ -522,6 +523,7 @@ where
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
+            let _ = writer.shutdown().await;
             return Ok(());
         }
         writer.write_all(&buf[..n]).await?;
