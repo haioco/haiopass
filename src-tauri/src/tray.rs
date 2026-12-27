@@ -2,12 +2,41 @@ use std::sync::OnceLock;
 use tauri::{
     tray::{TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState},
     menu::{Menu, MenuItem},
-    Manager,
+    AppHandle, Manager, Runtime, Window,
 };
 
 pub const TRAY_ID: &str = "haio-tray";
 
 static STATUS_ITEM: OnceLock<MenuItem<tauri::Wry>> = OnceLock::new();
+
+/// Show the main window and restore its Dock (macOS) or taskbar entry
+/// (Windows/Linux). The window close button hides both together, so any
+/// path that brings the window back (tray click, tray menu, second launch)
+/// has to restore the Dock/taskbar presence too.
+pub fn show_main_window<R: Runtime>(app_handle: &AppHandle<R>) {
+    #[cfg(target_os = "macos")]
+    let _ = app_handle.set_dock_visibility(true);
+    if let Some(window) = app_handle.get_webview_window("main") {
+        #[cfg(not(target_os = "macos"))]
+        let _ = window.set_skip_taskbar(false);
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// Hide the main window to the tray and drop its Dock / taskbar entry so the
+/// running app is reachable only through the tray icon. The bypass and its
+/// local proxy listeners stay alive.
+pub fn hide_main_window<R: Runtime>(app_handle: &AppHandle<R>, window: &Window<R>) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = window.set_skip_taskbar(true);
+    let _ = window.hide();
+    #[cfg(target_os = "macos")]
+    let _ = app_handle.set_dock_visibility(false);
+    #[cfg(not(target_os = "macos"))]
+    let _ = app_handle;
+}
 
 /// Reflect proxy state in the tray: a visible indicator of "the system
 /// proxy is currently modified" while the bypass is active.
@@ -59,12 +88,7 @@ pub async fn setup_tray(app_handle: &tauri::AppHandle) {
                         }
                     });
                 }
-                "open" => {
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
-                }
+                "open" => show_main_window(app),
                 "quit" => {
                     let app_handle = app.clone();
                     tauri::async_runtime::spawn(async move {
@@ -78,11 +102,7 @@ pub async fn setup_tray(app_handle: &tauri::AppHandle) {
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                let app = tray.app_handle();
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+                show_main_window(tray.app_handle());
             }
         })
         .build(app_handle)

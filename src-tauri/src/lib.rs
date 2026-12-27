@@ -245,11 +245,7 @@ pub fn run() {
         // Registered before every other plugin: a second launch must surface
         // the running window, never start a competing local proxy.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            tray::show_main_window(app);
         }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -431,8 +427,10 @@ pub fn run() {
                     let hide_to_tray = state.config.read().await.get().minimize_to_tray;
                     if hide_to_tray {
                         // Keep running in the tray — the bypass stays active;
-                        // restoring the window is one tray click away.
-                        let _ = window.hide();
+                        // restoring the window is one tray click away. Drop
+                        // the Dock/taskbar entry too so only the tray icon
+                        // remains until the window is opened again.
+                        tray::hide_main_window(&app_handle, &window);
                     } else {
                         let _ = crate::app::commands::quit_and_cleanup(state).await;
                         app_handle.exit(0);
