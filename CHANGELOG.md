@@ -5,6 +5,11 @@ The public release line continues from 2.0.6 as **3.0.0**.
 
 ## Unreleased (beta)
 
+- **Large TUN requests no longer stall mid-upload:** relay pumps now flush buffered TLS
+  writes after every chunk. `tokio-rustls` could accept a write into its userspace
+  buffer without sending the encrypted tail, so requests over roughly 100 KB (large
+  model/tool payloads) sat silently until the peer timed out and closed the flow. The
+  fix covers the TUN relay, HTTP proxy and SOCKS5 relays and their UDP paths.
 - **Tunnel mode (Linux beta):** Proxy/Tunnel switch on the home screen (synced with Settings)
   shows the active transport and readiness. While it is on, a TUN interface (`haio0`) with
   fake-IP DNS captures all traffic: allowlisted domains enter the HaioGate tunnel, everything
