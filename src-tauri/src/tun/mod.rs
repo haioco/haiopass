@@ -904,7 +904,16 @@ where
             Ok(n) => n,
             Err(e) => return PumpEnd::Source(e),
         };
-        if let Err(e) = writer.write_all(&buf[..n]).await {
+        // The gate stream is a TLS stream: tokio-rustls buffers plaintext
+        // internally and may leave ciphertext pending when the socket is
+        // briefly full. Without an explicit flush the remaining request sits
+        // in memory until another write (or shutdown), which stalls large
+        // uploads on the peer's read timeout. Flush every chunk.
+        let written = match writer.write_all(&buf[..n]).await {
+            Ok(()) => writer.flush().await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = written {
             let _ = writer.shutdown().await;
             // The write half is gone (for example the remote reset its read
             // side while a response is still streaming). Discard the rest of
@@ -1051,7 +1060,11 @@ async fn relay_udp_tunnel(
                 if n == 0 { break; }
                 if n > MAX_DATAGRAM { continue; }
                 let frame = udp::encode_frame(frame_addr, &buf[..n]);
-                if tunnel_write.write_all(&frame).await.is_err() { break; }
+                let written = match tunnel_write.write_all(&frame).await {
+                    Ok(()) => tunnel_write.flush().await,
+                    Err(e) => Err(e),
+                };
+                if written.is_err() { break; }
                 crate::traffic::add_sent(n as u64);
             }
             result = tunnel_read.read(&mut chunk) => {
@@ -1550,6 +1563,86 @@ mod tests {
         ) -> std::task::Poll<std::io::Result<()>> {
             std::task::Poll::Ready(Ok(()))
         }
+    }
+
+    /// Models tokio-rustls: poll_write accepts plaintext into an internal
+    /// buffer and returns Ready, while only poll_flush drains it to the wire.
+    struct FlushOnlyWriter<S> {
+        inner: S,
+        pending: Vec<u8>,
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for FlushOnlyWriter<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for FlushOnlyWriter<S> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.pending.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            while !this.pending.is_empty() {
+                match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.pending) {
+                    std::task::Poll::Ready(Ok(0)) => {
+                        return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                    }
+                    std::task::Poll::Ready(Ok(n)) => {
+                        this.pending.drain(..n);
+                    }
+                    std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                }
+            }
+            std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_tcp_flushes_buffered_writes_without_waiting_for_more_data() {
+        let (mut app, relay_a) = tokio::io::duplex(64);
+        let (relay_b, mut peer) = tokio::io::duplex(64);
+        let relay = tokio::spawn(relay_tcp(
+            relay_a,
+            FlushOnlyWriter {
+                inner: relay_b,
+                pending: Vec::new(),
+            },
+        ));
+
+        app.write_all(b"request").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut buf))
+            .await
+            .expect("relay must flush after each write; data was left buffered")
+            .unwrap();
+        assert_eq!(&buf[..n], b"request");
+
+        app.shutdown().await.unwrap();
+        peer.shutdown().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), relay).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

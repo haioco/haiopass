@@ -313,12 +313,17 @@ async fn relay_tcp(mut client: TcpStream, tunnel: GateStream) -> Result<()> {
                     let n = result?;
                     if n == 0 { return Ok(false); }
                     tunnel_write.write_all(&to_tunnel[..n]).await?;
+                    // tokio-rustls buffers plaintext and can leave ciphertext
+                    // pending when the socket is briefly full; flush so large
+                    // uploads do not stall until the next write/close.
+                    tunnel_write.flush().await?;
                     crate::traffic::add_sent(n as u64);
                 }
                 result = tunnel_read.read(&mut to_client) => {
                     let n = result?;
                     if n == 0 { return Ok(false); }
                     client_write.write_all(&to_client[..n]).await?;
+                    client_write.flush().await?;
                     crate::traffic::add_recv(n as u64);
                 }
             }
@@ -404,6 +409,7 @@ async fn run_udp_association(mut control: TcpStream, config: &SharedGateConfig) 
                     },
                 };
                 tunnel_write.write_all(&udp::encode_frame(destination, payload)).await?;
+                tunnel_write.flush().await?;
             }
             result = tunnel_read.read(&mut chunk) => {
                 let length = result?;

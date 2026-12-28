@@ -360,7 +360,11 @@ async fn handle_connection(
     if router.should_proxy(&host) {
         match dial_gate(&gate_config, &host, port).await {
             Ok(mut remote) => {
-                if let Err(e) = remote.write_all(&request.payload).await {
+                let written = match remote.write_all(&request.payload).await {
+                    Ok(()) => remote.flush().await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = written {
                     tracing::warn!("Tunnel write {}:{} failed: {}", host, port, e);
                     let _ = stream
                         .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
@@ -417,7 +421,11 @@ async fn relay_connect<U>(
     // Bytes read past the CONNECT headers belong to the tunnelled protocol
     // (usually the TLS ClientHello), so replay them before piping.
     if !leftover.is_empty() {
-        if let Err(e) = remote.write_all(leftover).await {
+        let written = match remote.write_all(leftover).await {
+            Ok(()) => remote.flush().await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = written {
             tracing::warn!("{} {}:{} replay failed: {}", label, host, port, e);
             return;
         }
@@ -522,7 +530,15 @@ where
             Ok(n) => n,
             Err(e) => return PumpEnd::Source(e),
         };
-        if let Err(e) = writer.write_all(&buf[..n]).await {
+        // The gate stream is a TLS stream: tokio-rustls may accept plaintext
+        // into its internal buffer while the socket is briefly full and leave
+        // the ciphertext pending until the next write. Flush every chunk so a
+        // large upload cannot sit in memory waiting for the peer to time out.
+        let written = match writer.write_all(&buf[..n]).await {
+            Ok(()) => writer.flush().await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = written {
             let _ = writer.shutdown().await;
             // Upload write failed while the response direction may still be
             // live. Drain this direction to EOF/error and keep the reverse
@@ -772,6 +788,88 @@ mod tests {
         ) -> std::task::Poll<std::io::Result<()>> {
             std::task::Poll::Ready(Ok(()))
         }
+    }
+
+    /// Models tokio-rustls: poll_write accepts plaintext into an internal
+    /// buffer and returns Ready, while only poll_flush drains it to the wire.
+    struct FlushOnlyWriter<S> {
+        inner: S,
+        pending: Vec<u8>,
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for FlushOnlyWriter<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for FlushOnlyWriter<S> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.pending.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            while !this.pending.is_empty() {
+                match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.pending) {
+                    std::task::Poll::Ready(Ok(0)) => {
+                        return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                    }
+                    std::task::Poll::Ready(Ok(n)) => {
+                        this.pending.drain(..n);
+                    }
+                    std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                }
+            }
+            std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copy_streams_flushes_buffered_writes_without_waiting_for_more_data() {
+        let (mut app, relay_a) = tokio::io::duplex(64);
+        let (relay_b, mut peer) = tokio::io::duplex(64);
+        let relay = tokio::spawn(copy_streams_with_idle(
+            relay_a,
+            FlushOnlyWriter {
+                inner: relay_b,
+                pending: Vec::new(),
+            },
+            "test",
+            Duration::from_secs(30),
+        ));
+
+        app.write_all(b"request").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut buf))
+            .await
+            .expect("relay must flush after each write; data was left buffered")
+            .unwrap();
+        assert_eq!(&buf[..n], b"request");
+
+        app.shutdown().await.unwrap();
+        peer.shutdown().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), relay).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
