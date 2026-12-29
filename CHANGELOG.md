@@ -25,19 +25,21 @@ The public release line continues from 2.0.6 as **3.0.0**.
   segmented control now share the preset-card glass language and follow dark/light themes.
 - **Default window 440×860** (minimum height 600) so the taller home fits without scrolling.
 
-## Unreleased (beta)
+## 3.5.0-3 (beta)
 
-- **TLS relay upload stall (#52):** TUN, SOCKS5 and HTTP relay paths now flush
+- **TLS relay upload stall ([#52](https://github.com/haioco/haiopass/issues/52)):** TUN, SOCKS5 and HTTP relay paths now flush
   after writes to the TLS gate stream. `tokio-rustls` can accept plaintext
   into its internal buffer while ciphertext is still pending on a full TCP
   socket; without an explicit flush, large uploads (e.g. a ~155 KB OpenCode
   request) stalled until the peer timed out. Regression tests model a writer
   that only drains on flush.
-- **Kiri dev-tool preset:** Settings → Dev Tool Proxy Presets gains a Kiri
+- **Kiri dev-tool preset ([#54](https://github.com/haioco/haiopass/issues/54)):** Settings → Dev Tool Proxy Presets gains a Kiri
   toggle. It configures Kiri's custom HTTP/HTTPS proxy (and passes it to new
   containers) through `kiri proxy set` when the daemon is reachable, or by
   writing `~/.kiri/proxy.json`, and restores the previous settings on
   disconnect.
+- **Connection mode radio pills:** Settings now shows Proxy and Tunnel (TUN) as
+  two side-by-side custom radio pills instead of a dropdown.
 - **Tunnel mode (Linux beta):** Proxy/Tunnel switch on the home screen (synced with Settings)
   shows the active transport and readiness. While it is on, a TUN interface (`haio0`) with
   fake-IP DNS captures all traffic: allowlisted domains enter the HaioGate tunnel, everything
