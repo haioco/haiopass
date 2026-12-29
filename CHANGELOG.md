@@ -27,6 +27,12 @@ The public release line continues from 2.0.6 as **3.0.0**.
 
 ## Unreleased (beta)
 
+- **TLS relay upload stall (#52):** TUN, SOCKS5 and HTTP relay paths now flush
+  after writes to the TLS gate stream. `tokio-rustls` can accept plaintext
+  into its internal buffer while ciphertext is still pending on a full TCP
+  socket; without an explicit flush, large uploads (e.g. a ~155 KB OpenCode
+  request) stalled until the peer timed out. Regression tests model a writer
+  that only drains on flush.
 - **Kiro preset + launch chip:** Settings → Dev Tool Proxy Presets gains a
   Kiro toggle that sets `http.proxy` in Kiro IDE's `User/settings.json`
   (JSONC-safe, backed up and restored on disconnect). Settings → per-app
