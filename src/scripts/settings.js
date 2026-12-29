@@ -6,7 +6,8 @@ const autostartToggle = document.getElementById('autostartToggle');
 const closeToTrayToggle = document.getElementById('closeToTrayToggle');
 const quicBlockToggle = document.getElementById('quicBlockToggle');
 const gamingToggle = document.getElementById('gamingToggle');
-const connectionModeSelect = document.getElementById('connectionModeSelect');
+const connectionModeToggle = document.getElementById('connectionModeToggle');
+const connectionModeValue = document.getElementById('connectionModeValue');
 const launchStatus = document.getElementById('launchStatus');
 const launchPresets = document.getElementById('launchPresets');
 const perAppList = document.getElementById('perAppList');
@@ -120,9 +121,11 @@ window.settingsModule = {
     closeToTrayToggle.checked = state.minimizeToTray !== false;
     quicBlockToggle.checked = Boolean(state.blockQuic);
     if (gamingToggle) gamingToggle.checked = Boolean(state.gamingMode);
-    if (connectionModeSelect) {
-      connectionModeSelect.value = state.connectionMode || 'proxy';
-      connectionModeSelect.dataset.current = connectionModeSelect.value;
+    if (connectionModeToggle) {
+      const mode = state.connectionMode === 'tun' ? 'tun' : 'proxy';
+      connectionModeToggle.checked = mode === 'tun';
+      connectionModeToggle.dataset.current = mode;
+      updateConnectionModeValue(mode);
     }
 
     await refreshPerAppList();
@@ -166,14 +169,24 @@ gamingToggle?.addEventListener('change', () => {
   });
 });
 
+function updateConnectionModeValue(mode) {
+  const isTun = mode === 'tun';
+  if (connectionModeValue) {
+    connectionModeValue.textContent = isTun ? t().connectionModeTun : t().connectionModeProxy;
+  }
+  if (connectionModeToggle) {
+    connectionModeToggle.setAttribute('aria-checked', isTun ? 'true' : 'false');
+  }
+}
+
 // Switching mode while connected restarts the connection in the new mode
 // (backend-side). Tunnel mode needs the privileged helper: confirm, then
 // let the backend raise the system pkexec prompt before switching.
-connectionModeSelect?.addEventListener('change', async () => {
-  const previous = connectionModeSelect.dataset.current || 'proxy';
-  const next = connectionModeSelect.value;
+connectionModeToggle?.addEventListener('change', async () => {
+  const previous = connectionModeToggle.dataset.current || 'proxy';
+  const next = connectionModeToggle.checked ? 'tun' : 'proxy';
   const tr = t();
-  connectionModeSelect.disabled = true;
+  connectionModeToggle.disabled = true;
   try {
     if (next === 'tun') {
       const status = await invoke('get_status');
@@ -186,7 +199,8 @@ connectionModeSelect?.addEventListener('change', async () => {
         }
         const okay = await window.confirmTunElevation();
         if (!okay) {
-          connectionModeSelect.value = previous;
+          connectionModeToggle.checked = previous === 'tun';
+          updateConnectionModeValue(previous);
           return;
         }
         try {
@@ -200,8 +214,9 @@ connectionModeSelect?.addEventListener('change', async () => {
       }
     }
     await invoke('set_connection_mode', { mode: next });
-    connectionModeSelect.dataset.current = next;
-    connectionModeSelect.value = next;
+    connectionModeToggle.dataset.current = next;
+    connectionModeToggle.checked = next === 'tun';
+    updateConnectionModeValue(next);
     if (typeof window.appReloadStatus === 'function') {
       await window.appReloadStatus();
     }
@@ -213,16 +228,18 @@ connectionModeSelect?.addEventListener('change', async () => {
     try {
       const status = await invoke('get_status');
       const mode = status.connectionMode || previous;
-      connectionModeSelect.value = mode;
-      connectionModeSelect.dataset.current = mode;
+      connectionModeToggle.checked = mode === 'tun';
+      connectionModeToggle.dataset.current = mode;
+      updateConnectionModeValue(mode);
       if (typeof window.appReloadStatus === 'function') {
         await window.appReloadStatus();
       }
     } catch (_) {
-      connectionModeSelect.value = previous;
+      connectionModeToggle.checked = previous === 'tun';
+      updateConnectionModeValue(previous);
     }
   } finally {
-    connectionModeSelect.disabled = false;
+    connectionModeToggle.disabled = false;
   }
 });
 

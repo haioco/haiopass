@@ -3955,8 +3955,7 @@ body {
 
 /* fields: soft translucent wells that sit inside the tinted card */
 #view-settings .text-input,
-#view-settings #portInput,
-#view-settings #connectionModeSelect {
+#view-settings #portInput {
   background: color-mix(in srgb, var(--surface-2) 62%, transparent);
   border: 1px solid var(--border);
   color: var(--text);
@@ -3967,8 +3966,7 @@ body {
 #view-settings .text-input::placeholder { color: var(--muted); }
 
 #view-settings .text-input:focus,
-#view-settings #portInput:focus,
-#view-settings #connectionModeSelect:focus {
+#view-settings #portInput:focus {
   outline: none;
   border-color: var(--brand);
   background: color-mix(in srgb, var(--surface-2) 86%, transparent);
@@ -3977,12 +3975,109 @@ body {
 
 #view-settings #portInput { font-weight: 700; }
 
-#view-settings #connectionModeSelect {
-  min-width: 112px;
-  padding: 8px 10px;
-  font-size: 12px;
-  font-weight: 600;
+/* Connection mode: full-width pill + large switch */
+.connection-mode-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+}
+
+.connection-mode-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  min-height: 66px;
+  padding: 12px 18px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background:
+    linear-gradient(145deg, color-mix(in srgb, var(--surface-3) 55%, transparent), transparent),
+    color-mix(in srgb, var(--surface-2) 82%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.04),
+    0 8px 24px -18px rgba(0, 0, 0, 0.55);
   cursor: pointer;
+  transition: border-color 0.2s, background 0.2s, box-shadow 0.2s;
+}
+
+.connection-mode-pill:hover {
+  border-color: var(--brand-ring);
+}
+
+.connection-mode-pill:focus-within {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px var(--brand-ring);
+}
+
+.connection-mode-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.connection-mode-title {
+  font-size: 16px;
+  font-weight: 800;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.connection-mode-value {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.native-switch.connection-mode-switch {
+  width: 58px;
+  height: 34px;
+  border: 0;
+  background: color-mix(in srgb, var(--text) 15%, var(--surface-3));
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.native-switch.connection-mode-switch::after {
+  width: 28px;
+  height: 28px;
+  top: 3px;
+  left: 3px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+[dir='rtl'] .native-switch.connection-mode-switch::after {
+  left: auto;
+  right: 3px;
+}
+
+.native-switch.connection-mode-switch:checked {
+  background: color-mix(in srgb, var(--brand) 52%, var(--surface-3));
+  border-color: transparent;
+}
+
+.native-switch.connection-mode-switch:checked::after {
+  transform: translateX(24px);
+}
+
+[dir='rtl'] .native-switch.connection-mode-switch:checked::after {
+  transform: translateX(-24px);
+}
+
+.native-switch.connection-mode-switch:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.connection-mode-desc {
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.5;
+  padding-inline: 4px;
 }
 
 /* theme segmented control mirrors the Home .seg pill */

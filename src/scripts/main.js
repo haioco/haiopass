@@ -47,7 +47,8 @@ const elevateCancel = $('elevateCancel');
 const modeProxyBtn = $('modeProxyBtn');
 const modeTunBtn = $('modeTunBtn');
 const modeHint = $('modeHint');
-const connectionModeSelect = $('connectionModeSelect');
+const connectionModeToggle = $('connectionModeToggle');
+const connectionModeValue = $('connectionModeValue');
 const trafficRow = $('trafficRow');
 const trafficUp = $('trafficUp');
 const trafficDown = $('trafficDown');
@@ -766,9 +767,14 @@ function renderConnectionMode(data) {
   const modeSeg = $('modeSeg');
   if (modeSeg) modeSeg.dataset.i = mode === 'tun' ? '1' : '0';
 
-  if (connectionModeSelect) {
-    if (connectionModeSelect.value !== mode) connectionModeSelect.value = mode;
-    connectionModeSelect.dataset.current = mode;
+  if (connectionModeToggle) {
+    const isTun = mode === 'tun';
+    if (connectionModeToggle.checked !== isTun) connectionModeToggle.checked = isTun;
+    connectionModeToggle.dataset.current = mode;
+    connectionModeToggle.setAttribute('aria-checked', isTun ? 'true' : 'false');
+    if (connectionModeValue) {
+      connectionModeValue.textContent = isTun ? t.connectionModeTun : t.connectionModeProxy;
+    }
   }
 
   let hint = '';
