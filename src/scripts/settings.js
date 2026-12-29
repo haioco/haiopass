@@ -37,6 +37,7 @@ export const PRESET_LABELS = {
   maven: 'Maven',
   pip: 'pip (Python)',
   docker: 'Docker',
+  kiri: 'Kiri',
   curl: 'curl',
 };
 
@@ -47,6 +48,7 @@ const PRESET_FILES = {
   maven: '~/.m2/settings.xml',
   pip: 'pip.ini (Windows) / ~/.config/pip/pip.conf',
   docker: '~/.docker/config.json',
+  kiri: '~/.kiri/proxy.json · /var/lib/kiri-daemon/.kiri/proxy.json',
   curl: '~/.curlrc',
 };
 

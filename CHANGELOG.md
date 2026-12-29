@@ -33,6 +33,11 @@ The public release line continues from 2.0.6 as **3.0.0**.
   socket; without an explicit flush, large uploads (e.g. a ~155 KB OpenCode
   request) stalled until the peer timed out. Regression tests model a writer
   that only drains on flush.
+- **Kiri dev-tool preset:** Settings → Dev Tool Proxy Presets gains a Kiri
+  toggle. It configures Kiri's custom HTTP/HTTPS proxy (and passes it to new
+  containers) through `kiri proxy set` when the daemon is reachable, or by
+  writing `~/.kiri/proxy.json`, and restores the previous settings on
+  disconnect.
 - **Tunnel mode (Linux beta):** Proxy/Tunnel switch on the home screen (synced with Settings)
   shows the active transport and readiness. While it is on, a TUN interface (`haio0`) with
   fake-IP DNS captures all traffic: allowlisted domains enter the HaioGate tunnel, everything

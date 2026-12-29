@@ -36,6 +36,7 @@ default and opt-in):
   - Maven: `~/.m2/settings.xml`
   - pip: `~/AppData/Roaming/pip/pip.ini` (Windows) or `~/.config/pip/pip.conf`
   - Docker: `~/.docker/config.json`
+  - Kiri: `~/.kiri/proxy.json` (macOS/user daemon) or `/var/lib/kiri-daemon/.kiri/proxy.json` (Linux service/Windows WSL); applied via `kiri proxy` when the daemon is running
   - curl: `~/.curlrc`
 
 ## Startup registration (opt-in)

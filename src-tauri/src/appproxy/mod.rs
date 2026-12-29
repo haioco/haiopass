@@ -2,12 +2,13 @@ pub mod gradle;
 pub mod maven;
 pub mod pip;
 pub mod docker;
+pub mod kiri;
 pub mod curl;
 pub mod detect;
 
 use std::collections::HashMap;
 
-const ALL_PRESETS: &[&str] = &["gradle", "maven", "pip", "docker", "curl"];
+const ALL_PRESETS: &[&str] = &["gradle", "maven", "pip", "docker", "kiri", "curl"];
 
 pub struct AppProxyRegistry {
     backups: HashMap<String, String>,
@@ -63,6 +64,11 @@ impl AppProxyRegistry {
                 self.backups.insert("docker".into(), backup);
                 docker::apply(addr)?;
             }
+            "kiri" => {
+                let backup = kiri::get_current()?;
+                self.backups.insert("kiri".into(), backup);
+                kiri::apply(addr)?;
+            }
             "curl" => {
                 let backup = curl::get_current()?;
                 self.backups.insert("curl".into(), backup);
@@ -112,6 +118,13 @@ impl AppProxyRegistry {
                     docker::restore(&backup)?;
                 } else {
                     docker::clear()?;
+                }
+            }
+            "kiri" => {
+                if let Some(backup) = self.backups.remove("kiri") {
+                    kiri::restore(&backup)?;
+                } else {
+                    kiri::clear()?;
                 }
             }
             "curl" => {
