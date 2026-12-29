@@ -194,13 +194,12 @@ mod tests {
 
     #[test]
     fn pick_target_prefers_absolute_appimage_on_linux() {
-        let exe = PathBuf::from("/tmp/.mountHaio/usr/bin/HaioBypass");
-        let picked = pick_install_target(
-            Some(std::ffi::OsStr::new("/home/u/Downloads/HaioBypass.AppImage")),
-            exe.clone(),
-            true,
-        );
-        assert_eq!(picked, PathBuf::from("/home/u/Downloads/HaioBypass.AppImage"));
+        // temp_dir() is absolute on every platform; a hard-coded "/home/..."
+        // path is NOT absolute on Windows (no drive letter) and fails there.
+        let exe = std::env::temp_dir().join(".mountHaio/usr/bin/HaioBypass");
+        let appimage = std::env::temp_dir().join("HaioBypass.AppImage");
+        let picked = pick_install_target(Some(appimage.as_os_str()), exe.clone(), true);
+        assert_eq!(picked, appimage);
     }
 
     #[test]
@@ -210,12 +209,9 @@ mod tests {
             pick_install_target(Some(std::ffi::OsStr::new("relative.AppImage")), exe.clone(), true),
             exe
         );
+        let appimage = std::env::temp_dir().join("HaioBypass.AppImage");
         assert_eq!(
-            pick_install_target(
-                Some(std::ffi::OsStr::new("/home/u/Downloads/HaioBypass.AppImage")),
-                exe.clone(),
-                false
-            ),
+            pick_install_target(Some(appimage.as_os_str()), exe.clone(), false),
             exe
         );
     }
