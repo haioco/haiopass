@@ -74,7 +74,7 @@ local listener (Settings → «مسیریابی برنامه‌ها»). Saved ap
 path, or by picking a running process.
 
 Chromium/Electron targets (`chrome`, `msedge`, `code`, `cursor`, `antigravity`,
-`kiro`, a bundled `resources/app.asar`, …) additionally receive
+a bundled `resources/app.asar`, …) additionally receive
 `--proxy-server=http://127.0.0.1:<http port>`, because their network stack
 ignores the environment variables.
 

@@ -1212,7 +1212,6 @@ const CHROMIUM_STEMS: &[&str] = &[
     "codium",
     "cursor",
     "antigravity",
-    "kiro",
     "brave",
     "vivaldi",
     "opera",
@@ -1226,7 +1225,6 @@ const CHROMIUM_HINTS: &[&str] = &[
     "electron",
     "antigravity",
     "cursor",
-    "kiro",
     "vivaldi",
     "brave-browser",
 ];
@@ -2534,7 +2532,6 @@ mod expand_tests {
             r"C:\Users\me\AppData\Local\Programs\Antigravity\Antigravity.exe"
         )));
         assert!(is_chromium_app(Path::new("/opt/Cursor/Cursor")));
-        assert!(is_chromium_app(Path::new("/Applications/Kiro.app/Contents/MacOS/Kiro")));
         assert!(!is_chromium_app(Path::new("/usr/bin/bash")));
         assert!(!is_chromium_app(Path::new(
             r"C:\Windows\System32\notepad.exe"

@@ -15,9 +15,6 @@ pub async fn detect_available() -> Vec<String> {
     if command_exists("docker") {
         available.push("docker".into());
     }
-    if command_exists("kiro") || crate::appproxy::kiro::config_dir_exists() {
-        available.push("kiro".into());
-    }
     if std::path::Path::new(&format!("{}/.curlrc", dirs::home_dir().unwrap_or_default().to_string_lossy())).exists() || command_exists("curl") {
         available.push("curl".into());
     }

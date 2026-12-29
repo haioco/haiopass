@@ -33,13 +33,6 @@ The public release line continues from 2.0.6 as **3.0.0**.
   socket; without an explicit flush, large uploads (e.g. a ~155 KB OpenCode
   request) stalled until the peer timed out. Regression tests model a writer
   that only drains on flush.
-- **Kiro preset + launch chip:** Settings → Dev Tool Proxy Presets gains a
-  Kiro toggle that sets `http.proxy` in Kiro IDE's `User/settings.json`
-  (JSONC-safe, backed up and restored on disconnect). Settings → per-app
-  routing also gets a Kiro launch chip on Windows/macOS/Linux, and Kiro is
-  recognized as an Electron app so it receives the Chromium proxy flag.
-  `kiro.dev` and `kiro.aws.dev` were added to the emergency fallback domain
-  list.
 - **Tunnel mode (Linux beta):** Proxy/Tunnel switch on the home screen (synced with Settings)
   shows the active transport and readiness. While it is on, a TUN interface (`haio0`) with
   fake-IP DNS captures all traffic: allowlisted domains enter the HaioGate tunnel, everything
