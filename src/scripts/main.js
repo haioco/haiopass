@@ -9,6 +9,11 @@ const $ = (id) => document.getElementById(id);
 const configInput = $('configInput');
 const configStatus = $('configStatus');
 const saveConfigBtn = $('saveConfigBtn');
+const pasteConfigBtn = $('pasteConfigBtn');
+const guestConfigInput = $('guestConfigInput');
+const guestConfigStatus = $('guestConfigStatus');
+const guestSaveBtn = $('guestSaveBtn');
+const guestPasteBtn = $('guestPasteBtn');
 const toggle = $('proxyToggle');
 const toggleTitle = $('toggleTitle');
 const domainCount = $('domainCount');
@@ -55,6 +60,7 @@ const appVersion = $('appVersion');
 const updateBanner = $('updateBanner');
 const updateText = $('updateText');
 const btnInstallUpdate = $('btnInstallUpdate');
+const btnDismissUpdate = $('btnDismissUpdate');
 const bypassInput = $('bypassInput');
 const bypassForm = $('bypassForm');
 const bypassSearch = $('bypassSearch');
@@ -1000,8 +1006,10 @@ function connectionMessage(res) {
 /* ------------------------------------------------------------------ */
 
 function parseAccessKey(uri) {
-  const match = (uri || '').trim().match(
-    /^(?:trojan|haio):\/\/([^@]+)@([^:/?#]+):(\d+)(?:\?([^#]*))?/i
+  // Find the link inside whatever was pasted — users frequently paste a
+  // whole message/text around the trojan:// or haio:// URL.
+  const match = (uri || '').match(
+    /(?:trojan|haio):\/\/([^@\s]+)@([^:/?#\s]+):(\d+)(?:\?([^#\s]*))?/i
   );
   if (!match) return null;
 
@@ -1018,7 +1026,7 @@ function parseAccessKey(uri) {
   const sni = query.get('sni') || server;
 
   if (!password || !server || !port || port < 1 || port > 65535) return null;
-  return { password, server, port, sni, raw: uri.trim() };
+  return { password, server, port, sni, raw: match[0] };
 }
 
 async function loadConfig() {
@@ -1026,6 +1034,7 @@ async function loadConfig() {
     const state = await invoke('get_state');
     if (state.accessUrl) {
       configInput.value = state.accessUrl;
+      if (guestConfigInput) guestConfigInput.value = state.accessUrl;
       if (typeof state.configSource === 'string') configSource = state.configSource;
       haiogateAccountId = state.haiogateAccountId || null;
       deviceIdentity = state.deviceCertificate || null;
@@ -1090,54 +1099,152 @@ async function loadConfig() {
   return null;
 }
 
-saveConfigBtn.addEventListener('click', async () => {
+function setStatusEl(el, msg, ok) {
+  if (!el) return;
+  el.textContent = msg;
+  el.className = `config-status ${ok === true ? 'ok' : ok === false ? 'bad' : ''}`;
+}
+
+// Shared by the onboarding card and the always-visible guest card on Home:
+// persists a manually pasted trojan/haio link and flips the app into the
+// manual-config state. Returns true on success.
+async function applyAccessKey(parsed) {
+  const res = await invoke('save_config', { accessUrl: parsed.raw });
+  if (!res || !res.success) return false;
+
+  parsedConfig = parsed;
+  // Keep both link fields (onboarding + Home guest card) showing the
+  // active link; copy-link reads the onboarding field first.
+  if (configInput && configInput.value !== parsed.raw) configInput.value = parsed.raw;
+  if (guestConfigInput && guestConfigInput.value !== parsed.raw) guestConfigInput.value = parsed.raw;
+  lastVerifiedConnectionState = null;
+  window.appHasConfig = true;
+  configSource = 'manual';
+  haiogateAccountId = null;
+  deviceIdentity = null;
+  syncPortalActiveConfig();
+  window.dispatchEvent(new CustomEvent('app:config-cleared'));
+  renderConfigStatus();
+  updateServerStat();
+  btnSetup.disabled = false;
+  window.portalModule?.refreshSession?.();
+  return true;
+}
+
+async function handleSaveAccessKey(inputEl, btn, statusEl, onSaved) {
   const t = translations[currentLang];
-  const parsed = parseAccessKey(configInput.value);
+  const parsed = parseAccessKey(inputEl.value);
 
   if (!parsed) {
-    configInput.classList.add('bad');
-    setConfigStatus(t.invalidConfig, false);
+    inputEl.classList.add('bad');
+    setStatusEl(statusEl, t.invalidConfig, false);
     showError(t.invalidConfig);
     return;
   }
 
-  configInput.classList.remove('bad');
-  saveConfigBtn.disabled = true;
+  inputEl.classList.remove('bad');
+  if (btn) btn.disabled = true;
 
   try {
-    const res = await invoke('save_config', { accessUrl: parsed.raw });
-    if (!res || !res.success) {
-      setConfigStatus(t.saveFailed, false);
+    if (!(await applyAccessKey(parsed))) {
+      setStatusEl(statusEl, t.saveFailed, false);
       showError(t.saveFailed);
       return;
     }
-
-    parsedConfig = parsed;
-    lastVerifiedConnectionState = null;
-    window.appHasConfig = true;
-    configSource = 'manual';
-    haiogateAccountId = null;
-    deviceIdentity = null;
-    syncPortalActiveConfig();
-    window.dispatchEvent(new CustomEvent('app:config-cleared'));
-    renderConfigStatus();
-    updateServerStat();
-    btnSetup.disabled = false;
-    saveConfigBtn.textContent = `\u2713 ${t.saved}`;
-    setTimeout(() => {
-      saveConfigBtn.textContent = translations[currentLang].saveConfig;
-    }, 1800);
-
-    showDashboard();
-    window.portalModule?.refreshSession?.();
-    await loadStatus();
+    setStatusEl(statusEl, `\u2713 ${parsed.server}:${parsed.port}`, true);
+    if (btn) {
+      const original = btn.dataset.i18n
+        ? translations[currentLang][btn.dataset.i18n]
+        : btn.textContent;
+      btn.textContent = `\u2713 ${t.saved}`;
+      setTimeout(() => {
+        btn.textContent = translations[currentLang][btn.dataset.i18n] || original;
+      }, 1800);
+    }
+    if (onSaved) await onSaved();
+    else await loadStatus();
   } catch (error) {
-    setConfigStatus(String(error) || t.saveFailed, false);
+    setStatusEl(statusEl, String(error) || t.saveFailed, false);
     showError(String(error) || t.saveFailed);
   } finally {
-    saveConfigBtn.disabled = false;
+    if (btn) btn.disabled = false;
   }
-});
+}
+
+saveConfigBtn.addEventListener('click', () =>
+  handleSaveAccessKey(configInput, saveConfigBtn, configStatus, async () => {
+    showDashboard();
+    await loadStatus();
+  })
+);
+
+guestSaveBtn?.addEventListener('click', () =>
+  handleSaveAccessKey(guestConfigInput, guestSaveBtn, guestConfigStatus, async () => {
+    refreshHomeCard();
+    await loadStatus();
+  })
+);
+
+// Live feedback while typing/pasting a link: a valid link shows its
+// server:port immediately, so a typo is caught before hitting Save.
+function wireLinkValidation(inputEl, statusEl) {
+  if (!inputEl || !statusEl) return;
+  inputEl.addEventListener('input', () => {
+    const t = translations[currentLang];
+    if (!inputEl.value.trim()) {
+      inputEl.classList.remove('bad');
+      setStatusEl(statusEl, '', null);
+      return;
+    }
+    const parsed = parseAccessKey(inputEl.value);
+    if (parsed) {
+      inputEl.classList.remove('bad');
+      setStatusEl(statusEl, `\u2713 ${t.linkLooksValid} — ${parsed.server}:${parsed.port}`, true);
+    } else {
+      inputEl.classList.add('bad');
+      setStatusEl(statusEl, t.linkInvalidHint, false);
+    }
+  });
+}
+wireLinkValidation(configInput, configStatus);
+wireLinkValidation(guestConfigInput, guestConfigStatus);
+
+async function pasteIntoLinkInput(inputEl, statusEl) {
+  try {
+    const text = await navigator.clipboard.readText();
+    if (text) {
+      inputEl.value = text;
+      inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+      return;
+    }
+  } catch (_) {
+    // Clipboard read needs permission in some webviews — fall through to
+    // focusing the field so the user can paste with Ctrl+V.
+  }
+  inputEl.focus();
+}
+pasteConfigBtn?.addEventListener('click', () => pasteIntoLinkInput(configInput, configStatus));
+guestPasteBtn?.addEventListener('click', () => pasteIntoLinkInput(guestConfigInput, guestConfigStatus));
+
+// Bring the guest-link card into view (HaioGate logged-out screen and the
+// Settings shortcut both land here). Without any saved config the
+// onboarding field is the guest entry point instead.
+function focusGuestLink() {
+  if (!parsedConfig) {
+    showOnboarding();
+    setTimeout(() => configInput?.focus(), 60);
+    return;
+  }
+  showDashboard();
+  switchTab('home');
+  setTimeout(() => {
+    guestConfigInput?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    guestConfigInput?.focus();
+  }, 60);
+}
+window.appFocusGuestLink = focusGuestLink;
+$('hgGuestLinkBtn')?.addEventListener('click', focusGuestLink);
+$('btnGuestLinkSettings')?.addEventListener('click', focusGuestLink);
 
 /* ------------------------------------------------------------------ */
 /* Copy connection link (guest + manual + HaioGate)                   */
@@ -1164,8 +1271,11 @@ function askShareWarning() {
 }
 
 async function currentAccessUrl() {
-  if (configInput.value && parseAccessKey(configInput.value)) {
-    return configInput.value.trim();
+  const parsed = configInput.value ? parseAccessKey(configInput.value) : null;
+  if (parsed) return parsed.raw;
+  if (guestConfigInput?.value) {
+    const guestParsed = parseAccessKey(guestConfigInput.value);
+    if (guestParsed) return guestParsed.raw;
   }
   try {
     const state = await invoke('get_state');
@@ -1710,19 +1820,48 @@ btnRefreshDomains.addEventListener('click', async () => {
 /* Updates                                                             */
 /* ------------------------------------------------------------------ */
 
+const FALLBACK_DOWNLOAD_URL = 'https://github.com/haioco/haiopass/releases/latest';
+
+function openDownloadPage() {
+  const url = pendingUpdate?.downloadUrl || FALLBACK_DOWNLOAD_URL;
+  if (window.__TAURI__?.shell?.open) {
+    window.__TAURI__.shell.open(url);
+  } else {
+    window.open(url, '_blank', 'noopener');
+  }
+}
+
 function renderUpdateBanner() {
   const t = translations[currentLang];
   if (!pendingUpdate) {
     updateBanner.classList.add('hidden');
     return;
   }
-  updateText.textContent = t.updateAvailable.replace('{v}', `v${pendingUpdate.version}`);
-  btnInstallUpdate.textContent = t.installUpdate;
+  const base = t.updateAvailable.replace('{v}', `v${pendingUpdate.version}`);
+  if (pendingUpdate.manual) {
+    // Install location is read-only (e.g. a system .deb): offer the manual
+    // download instead of an install button that only fails.
+    updateText.textContent = `${base} — ${t.updateManualHint}`;
+    btnInstallUpdate.textContent = t.downloadUpdate;
+  } else {
+    updateText.textContent = base;
+    btnInstallUpdate.textContent = t.installUpdate;
+  }
   updateBanner.classList.remove('hidden');
 }
 
+btnDismissUpdate?.addEventListener('click', () => {
+  updateBanner.classList.add('hidden');
+});
+
 btnInstallUpdate.addEventListener('click', async () => {
   const t = translations[currentLang];
+
+  if (pendingUpdate?.manual) {
+    openDownloadPage();
+    return;
+  }
+
   btnInstallUpdate.disabled = true;
   setLoading(true, t.updating);
 
@@ -1732,7 +1871,20 @@ btnInstallUpdate.addEventListener('click', async () => {
     showError(t.updateRestart);
   } catch (error) {
     setLoading(false);
-    showError(String(error) || t.updateFailed);
+    const raw = String(error || '');
+    if (/not writable|Permission denied|os error 13|Access is denied/i.test(raw)) {
+      // Backend already maps this class to a friendly message with the
+      // download URL; switch the banner to manual mode as belt-and-braces.
+      pendingUpdate = {
+        ...(pendingUpdate || {}),
+        manual: true,
+        downloadUrl: pendingUpdate?.downloadUrl || FALLBACK_DOWNLOAD_URL,
+      };
+      renderUpdateBanner();
+      showNotice(`${t.updateManualHint} ${pendingUpdate.downloadUrl}`);
+    } else {
+      showError(raw || t.updateFailed);
+    }
     btnInstallUpdate.disabled = false;
   }
 });
@@ -1741,7 +1893,12 @@ async function checkForUpdates() {
   try {
     const res = await invoke('check_for_updates');
     if (res && res.available) {
-      pendingUpdate = { version: res.version, notes: res.notes };
+      pendingUpdate = {
+        version: res.version,
+        notes: res.notes,
+        manual: Boolean(res.manual),
+        downloadUrl: res.downloadUrl || FALLBACK_DOWNLOAD_URL,
+      };
       renderUpdateBanner();
     }
   } catch (_) {
@@ -1758,7 +1915,12 @@ listen('status:update', () => {
 });
 
 listen('update:available', (data) => {
-  pendingUpdate = { version: data.version, notes: data.notes };
+  pendingUpdate = {
+    version: data.version,
+    notes: data.notes,
+    manual: Boolean(data.manual),
+    downloadUrl: data.downloadUrl || FALLBACK_DOWNLOAD_URL,
+  };
   renderUpdateBanner();
 });
 

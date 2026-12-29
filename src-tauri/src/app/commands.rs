@@ -2208,6 +2208,8 @@ pub async fn check_for_updates(app_handle: tauri::AppHandle) -> Result<serde_jso
             "version": update.version,
             "notes": update.notes,
             "currentVersion": current,
+            "manual": update.manual,
+            "downloadUrl": update.download_url,
         })),
         Ok(None) => Ok(serde_json::json!({
             "available": false,
@@ -2237,7 +2239,28 @@ pub async fn install_update(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Restart into the new version
+    // Restart into the new version. Inside an AppImage, `restart()` would
+    // re-exec the binary on the old (now stale) FUSE mount, so relaunch the
+    // replaced $APPIMAGE file instead — after a short delay so this process
+    // (and its single-instance lock) is gone first.
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) =
+        std::env::var_os("APPIMAGE").filter(|p| std::path::Path::new(p).is_absolute())
+    {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let spawned = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 1; exec \"$0\" \"$@\"")
+            .arg(&appimage)
+            .args(&args)
+            .spawn();
+        if spawned.is_ok() {
+            app_handle.exit(0);
+            #[allow(unreachable_code)]
+            return Ok(serde_json::json!({ "success": true }));
+        }
+    }
+
     app_handle.restart();
     #[allow(unreachable_code)]
     Ok(serde_json::json!({ "success": true }))

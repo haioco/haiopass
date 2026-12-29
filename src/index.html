@@ -40,6 +40,7 @@
       <span class="update-icon" aria-hidden="true">&#11014;&#65039;</span>
       <span class="update-text" id="updateText"></span>
       <button class="btn primary sm" id="btnInstallUpdate" type="button"></button>
+      <button class="btn ghost sm" id="btnDismissUpdate" type="button" aria-label="Close">✕</button>
     </div>
 
     <main class="content" id="appContent">
@@ -73,6 +74,7 @@
             data-i18n-placeholder="configPlaceholder"></textarea>
           <div class="config-actions">
             <span class="config-status" id="configStatus" aria-live="polite"></span>
+            <button class="btn ghost sm" id="pasteConfigBtn" type="button" data-i18n="pasteLink">Paste from clipboard</button>
             <button class="btn primary" id="saveConfigBtn" type="button" data-i18n="saveConfig">Save Config</button>
           </div>
         </div>
@@ -205,6 +207,31 @@
             </div>
           </div>
 
+          <!-- Guest / manual Trojan link: always reachable, replaces the saved key -->
+          <div class="card onboarding-path" id="guestLinkCard">
+            <div class="path-head">
+              <span class="path-badge" data-i18n="hgGuest">مهمان</span>
+              <span class="path-title" data-i18n="guestLinkTitle">لینک مهمان (Trojan)</span>
+            </div>
+            <p class="path-desc" data-i18n="guestLinkHint">
+              لینک کانفیگ Trojan یا Haio را بچسبانید؛ بدون حساب وصل می‌شود و لینک قبلی جایگزین می‌شود.
+            </p>
+            <label class="field-label" for="guestConfigInput" data-i18n="configLabel">Your Access Key</label>
+            <textarea
+              id="guestConfigInput"
+              class="config-input"
+              rows="2"
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="trojan://..."
+              data-i18n-placeholder="configPlaceholder"></textarea>
+            <div class="config-actions">
+              <span class="config-status" id="guestConfigStatus" aria-live="polite"></span>
+              <button class="btn ghost sm" id="guestPasteBtn" type="button" data-i18n="pasteLink">Paste from clipboard</button>
+              <button class="btn primary" id="guestSaveBtn" type="button" data-i18n="replaceConfig">ذخیره و جایگزینی لینک</button>
+            </div>
+          </div>
+
           <!-- HaioGate summary: shown when the applied config came from an account -->
           <div class="card hg-home-card hidden" id="homeHaioGateCard">
             <div class="hg-home-head">
@@ -302,8 +329,9 @@
             <button class="btn ghost block" id="hgPlansBtn" type="button" data-i18n="hgViewPlans">مشاهده پلن‌ها</button>
             <button class="btn ghost block hidden" id="hgInviteGuestBtn" type="button" data-i18n="hgInvitePath">مهمان — لینک دعوت دارم</button>
             <p class="hg-fine">
-              <span data-i18n="hgGuestHint">مهمان هستید؟ لینک کانفیگ خود را از صفحه خانه وارد کنید.</span>
+              <span data-i18n="hgGuestHint">مهمان هستید؟ لینک کانفیگ Trojan خود را بدون حساب وارد کنید:</span>
             </p>
+            <button class="btn primary block" id="hgGuestLinkBtn" type="button" data-i18n="guestLinkTitle">لینک مهمان (Trojan)</button>
             <p class="hg-fine">
               <a href="https://console.haio.ir" target="_blank" rel="noopener" data-i18n="hgViewInConsole">مشاهده در پنل</a>
             </p>
@@ -680,6 +708,11 @@
           <div class="settings-group">
             <span class="group-label" data-i18n="devToolPresets">Dev Tool Proxy Presets</span>
             <div class="presets-list" id="presetsList"></div>
+          </div>
+
+          <div class="settings-group">
+            <span class="group-label" data-i18n="guestLinkTitle">لینک مهمان (Trojan)</span>
+            <button class="btn ghost" id="btnGuestLinkSettings" type="button" data-i18n="replaceConfig">ذخیره و جایگزینی لینک</button>
           </div>
 
           <div class="settings-group">

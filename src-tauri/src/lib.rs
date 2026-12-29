@@ -310,6 +310,8 @@ pub fn run() {
                             serde_json::json!({
                                 "version": update.version,
                                 "notes": update.notes,
+                                "manual": update.manual,
+                                "downloadUrl": update.download_url,
                             }),
                         );
                     }
