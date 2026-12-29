@@ -3979,25 +3979,26 @@ body {
 .connection-mode-wrap {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
+  gap: 8px;
+  padding: 10px 14px 12px;
   border-bottom: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
 }
 
 .connection-mode-options {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
 }
 
 .connection-mode-pill {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 8px;
   width: 100%;
-  min-height: 64px;
-  padding: 12px 18px;
+  min-width: 0;
+  min-height: 48px;
+  padding: 9px 12px;
   border-radius: 999px;
   border: 1px solid var(--border-strong);
   background:
@@ -4005,7 +4006,7 @@ body {
     color-mix(in srgb, var(--surface-2) 82%, transparent);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.04),
-    0 8px 24px -18px rgba(0, 0, 0, 0.55);
+    0 6px 18px -14px rgba(0, 0, 0, 0.55);
   cursor: pointer;
   transition: border-color 0.2s, background 0.2s, box-shadow 0.2s;
 }
@@ -4031,18 +4032,22 @@ body {
 }
 
 .connection-mode-title {
-  font-size: 16px;
-  font-weight: 800;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 700;
   line-height: 1.35;
   letter-spacing: -0.01em;
   color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .connection-mode-radio {
   -webkit-appearance: none;
   appearance: none;
-  width: 58px;
-  height: 34px;
+  width: 44px;
+  height: 26px;
   flex-shrink: 0;
   margin: 0;
   border: 0;
@@ -4057,13 +4062,13 @@ body {
 .connection-mode-radio::after {
   content: '';
   position: absolute;
-  width: 28px;
-  height: 28px;
+  width: 20px;
+  height: 20px;
   top: 3px;
   left: 3px;
   border-radius: 50%;
   background: #fff;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
   transition: transform 0.22s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
@@ -4077,11 +4082,11 @@ body {
 }
 
 .connection-mode-radio:checked::after {
-  transform: translateX(24px);
+  transform: translateX(18px);
 }
 
 [dir='rtl'] .connection-mode-radio:checked::after {
-  transform: translateX(-24px);
+  transform: translateX(-18px);
 }
 
 .connection-mode-radio:focus-visible {
