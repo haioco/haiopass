@@ -5,6 +5,19 @@ The public release line continues from 2.0.6 as **3.0.0**.
 
 ## Unreleased (beta)
 
+- **Auto-update on Linux AppImage fixed:** the updater used to write to the running
+  binary inside the AppImage's read-only `/tmp/.mount` FUSE mount, failing with
+  "Permission denied (os error 13)". It now installs to the real `$APPIMAGE` file,
+  probes whether the install location is writable, and — for root-owned or
+  read-only installs (`.deb` in `/usr/bin`, Program Files) — offers a manual
+  download from the releases page instead of a raw OS error. The post-install
+  relaunch now re-executes the AppImage file itself, not the stale mount path.
+- **Guest Trojan link on Home:** a `trojan://`/`haio://` config link can now be
+  pasted and applied at any time from an always-visible card on the Home screen
+  (with a paste-from-clipboard button and live validation), from the Haiogate
+  logged-out screen, or via a Settings shortcut — previously the paste box only
+  existed in first-run onboarding and was unreachable once any config existed.
+  Applying a new link replaces the previous one and switches live.
 - **Large TUN requests no longer stall mid-upload:** relay pumps now flush buffered TLS
   writes after every chunk. `tokio-rustls` could accept a write into its userspace
   buffer without sending the encrypted tail, so requests over roughly 100 KB (large
