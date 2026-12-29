@@ -3,13 +3,43 @@
 All notable changes to HaioBypass / HaioGate desktop are recorded here.
 The public release line continues from 2.0.6 as **3.0.0**.
 
-## Unreleased (beta)
+## 3.5.0-2 (beta)
 
-- **Large TUN requests no longer stall mid-upload:** relay pumps now flush buffered TLS
-  writes after every chunk. `tokio-rustls` could accept a write into its userspace
-  buffer without sending the encrypted tail, so requests over roughly 100 KB (large
-  model/tool payloads) sat silently until the peer timed out and closed the flow. The
-  fix covers the TUN relay, HTTP proxy and SOCKS5 relays and their UDP paths.
+- **Proxy relay ECONNRESET fix:** the HTTP proxy relay is back on `copy_bidirectional` with an idle-only limit instead of a total session cap, and traffic metering is restored. Includes upstream's 3.4.0-10/3.4.0-11 relay fixes merged into the TUN relay.
+- **Close to tray:** closing the window now drops the Dock icon on macOS and the taskbar entry on Windows/Linux; reopening from the tray or a second launch restores it.
+- **macOS TUN fixes:** kernel-assigned utun unit, helper request IDs, scoped bypass routes, DNS takeover cleanup, and proxy/TUN relay diagnostics.
+
+## 3.5.0-0 (beta) — Arena UI redesign
+
+- **Frameless macOS window:** decorations removed; the transparent window is clipped with the
+  native 28px corner radius and a shadow, and the traffic-light buttons moved into a custom
+  50px title row.
+- **Arena-template home:** a bigger power orb (+20px on every side), status pill, segmented
+  Proxy/Tunnel switch, and a live traffic card (up/down rates, session total) with a
+  sparkline drawn like the Arena web template.
+- **Contour rings:** wavy closed lines around the orb (ported from the Flutter client's
+  `_Contours` painter), tinted and static, behind the switch.
+- **New icon set + font:** every app icon replaced with the Hugeicons Rounded/Bulk set;
+  the AradFD font is bundled for all UI text.
+- **Themed surfaces:** Bypass list rows, Settings cards, fields, switches and the theme
+  segmented control now share the preset-card glass language and follow dark/light themes.
+- **Default window 440×860** (minimum height 600) so the taller home fits without scrolling.
+
+## 3.5.0-3 (beta)
+
+- **TLS relay upload stall ([#52](https://github.com/haioco/haiopass/issues/52)):** TUN, SOCKS5 and HTTP relay paths now flush
+  after writes to the TLS gate stream. `tokio-rustls` can accept plaintext
+  into its internal buffer while ciphertext is still pending on a full TCP
+  socket; without an explicit flush, large uploads (e.g. a ~155 KB OpenCode
+  request) stalled until the peer timed out. Regression tests model a writer
+  that only drains on flush.
+- **Kiri dev-tool preset ([#54](https://github.com/haioco/haiopass/issues/54)):** Settings → Dev Tool Proxy Presets gains a Kiri
+  toggle. It configures Kiri's custom HTTP/HTTPS proxy (and passes it to new
+  containers) through `kiri proxy set` when the daemon is reachable, or by
+  writing `~/.kiri/proxy.json`, and restores the previous settings on
+  disconnect.
+- **Connection mode radio pills:** Settings now shows Proxy and Tunnel (TUN) as
+  two side-by-side custom radio pills instead of a dropdown.
 - **Tunnel mode (Linux beta):** Proxy/Tunnel switch on the home screen (synced with Settings)
   shows the active transport and readiness. While it is on, a TUN interface (`haio0`) with
   fake-IP DNS captures all traffic: allowlisted domains enter the HaioGate tunnel, everything

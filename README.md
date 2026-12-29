@@ -6,6 +6,14 @@ through HaioGate; everything else stays direct. No full-device VPN, no browser e
 [Download the latest release](https://github.com/haioco/haiopass/releases/latest) ·
 [Haio panel](https://my.haio.ir) · [Anti-sanction service](https://haio.ir/تحریم-شکن/)
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="HaioBypass home screen on macOS (dark theme)" width="440" />
+</p>
+
+<p align="center">
+  <img src="docs/haio-logo.png" alt="Haio logo" width="120" />
+</p>
+
 ---
 
 ## What it does
@@ -47,7 +55,7 @@ second user or team seat.
   included.
 - **Selective by design** — a domain allowlist decides what enters the tunnel; everything else is
   direct.
-- **Dev-tool presets** — Gradle, Maven, npm, pip, git, Docker, Go, curl.
+- **Dev-tool presets** — Gradle, Maven, pip, Docker, Kiri, curl.
 - **Tray, autostart, auto-update** — updates prefer `my.haio.ir` and fall back to GitHub.
 
 ## Platforms

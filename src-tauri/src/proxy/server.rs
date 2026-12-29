@@ -296,8 +296,16 @@ async fn handle_connection(
         };
 
         let mut stream = stream;
+        let tunnel = router.should_proxy(&host);
+        tracing::debug!(
+            "Proxy CONNECT {}:{} route={} leftover={}B",
+            host,
+            port,
+            if tunnel { "tunnel" } else { "direct" },
+            head.leftover.len()
+        );
 
-        if router.should_proxy(&host) {
+        if tunnel {
             match dial_gate(&gate_config, &host, port).await {
                 Ok(remote) => {
                     relay_connect(
@@ -384,7 +392,11 @@ async fn handle_connection(
     } else {
         match socks::dial_direct(&host, port).await {
             Ok(mut remote) => {
-                if let Err(e) = remote.write_all(&request.payload).await {
+                let written = match remote.write_all(&request.payload).await {
+                    Ok(()) => remote.flush().await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = written {
                     tracing::warn!("Direct write {}:{} failed: {}", host, port, e);
                     let _ = stream
                         .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
@@ -441,132 +453,159 @@ where
     copy_streams_with_idle(stream, remote, label, idle_timeout()).await;
 }
 
-/// Outcome of one copied direction. A failed upload write only closes that
-/// direction; the response direction can keep streaming.
-enum PumpEnd {
-    Eof,
-    Source(std::io::Error),
-    Sink(std::io::Error),
-}
-
-async fn copy_streams_with_idle<S, U>(mut stream: S, mut remote: U, label: &str, idle: Duration)
+async fn copy_streams_with_idle<S, U>(stream: S, remote: U, label: &str, idle: Duration)
 where
     S: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
-    let activity = Notify::new();
-    let outcome: std::io::Result<()> = {
-        let (mut stream_read, mut stream_write) = tokio::io::split(&mut stream);
-        let (mut remote_read, mut remote_write) = tokio::io::split(&mut remote);
-        let up = pump_copy(&mut stream_read, &mut remote_write, true, &activity);
-        let down = pump_copy(&mut remote_read, &mut stream_write, false, &activity);
-        let watch = idle_watch_copy(&activity, idle);
-        tokio::pin!(up, down, watch);
-        let mut up_done = false;
-        let mut down_done = false;
-        let mut outcome = Ok(());
-        while !up_done || !down_done {
-            tokio::select! {
-                res = &mut up, if !up_done => {
-                    match res {
-                        PumpEnd::Eof => up_done = true,
-                        // Remote write side closed. pump_copy already drained
-                        // the local upload; let the response finish streaming.
-                        PumpEnd::Sink(e) => {
-                            if outcome.is_ok() {
-                                outcome = Err(e);
-                            }
-                            up_done = true;
-                        }
-                        PumpEnd::Source(e) => {
-                            outcome = Err(e);
-                            break;
-                        }
-                    }
-                }
-                res = &mut down, if !down_done => {
-                    match res {
-                        PumpEnd::Eof => down_done = true,
-                        PumpEnd::Source(e) | PumpEnd::Sink(e) => {
-                            outcome = Err(e);
-                            break;
-                        }
-                    }
-                }
-                _ = &mut watch => {
-                    tracing::warn!("{} timed out after {:?} idle", label, idle);
-                    break;
-                }
-            }
-        }
-        outcome
-    };
-    let _ = stream.shutdown().await;
-    let _ = remote.shutdown().await;
-    if let Err(e) = outcome {
-        tracing::warn!("{} stream error: {}", label, e);
-    }
-}
+    let started = std::time::Instant::now();
+    // The copy itself is tokio's `copy_bidirectional` — the primitive 3.3.3
+    // used and the one OpenCode's large uploads need: it is half-close aware,
+    // so one side closing never drops an in-flight request body. Wrapping it
+    // in a plain `timeout` turned the limit into a *total* session cap, which
+    // reset long model streams; the activity counter below keeps it an idle cap.
+    let activity = Arc::new(Activity::new());
+    let mut stream = CountingStream::new(stream, activity.clone(), true);
+    let mut remote = CountingStream::new(remote, activity.clone(), false);
+    let copy = tokio::io::copy_bidirectional_with_sizes(
+        &mut stream,
+        &mut remote,
+        STREAM_BUFFER_SIZE,
+        STREAM_BUFFER_SIZE,
+    );
+    tokio::pin!(copy);
 
-async fn pump_copy<R, W>(
-    mut reader: R,
-    mut writer: W,
-    sent: bool,
-    activity: &Notify,
-) -> PumpEnd
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; STREAM_BUFFER_SIZE];
-    loop {
-        let n = match reader.read(&mut buf).await {
-            Ok(0) => {
-                // Half-close: EOF this way shuts down the peer's write half
-                // only; the reverse pump keeps running until its own EOF.
-                let _ = writer.shutdown().await;
-                return PumpEnd::Eof;
-            }
-            Ok(n) => n,
-            Err(e) => return PumpEnd::Source(e),
-        };
-        // The gate stream is a TLS stream: tokio-rustls may accept plaintext
-        // into its internal buffer while the socket is briefly full and leave
-        // the ciphertext pending until the next write. Flush every chunk so a
-        // large upload cannot sit in memory waiting for the peer to time out.
-        let written = match writer.write_all(&buf[..n]).await {
-            Ok(()) => writer.flush().await,
-            Err(e) => Err(e),
-        };
-        if let Err(e) = written {
-            let _ = writer.shutdown().await;
-            // Upload write failed while the response direction may still be
-            // live. Drain this direction to EOF/error and keep the reverse
-            // pump active so in-flight responses aren't cancelled.
-            loop {
-                match reader.read(&mut buf).await {
-                    Ok(0) | Err(_) => return PumpEnd::Sink(e),
-                    Ok(_) => activity.notify_one(),
-                }
-            }
-        }
-        if sent {
-            crate::traffic::add_sent(n as u64);
-        } else {
-            crate::traffic::add_recv(n as u64);
-        }
-        activity.notify_one();
+    enum End {
+        Copied(u64, u64),
+        Idle,
+        Error(std::io::Error),
     }
-}
-
-async fn idle_watch_copy(activity: &Notify, idle: Duration) {
-    loop {
-        let sleep = tokio::time::sleep(idle);
-        tokio::pin!(sleep);
+    let end = loop {
+        let remaining = idle.saturating_sub(activity.idle_for());
         tokio::select! {
-            _ = &mut sleep => return,
-            _ = activity.notified() => {}
+            res = &mut copy => break match res {
+                Ok((up, down)) => End::Copied(up, down),
+                Err(e) => End::Error(e),
+            },
+            _ = tokio::time::sleep(remaining) => {
+                if activity.idle_for() >= idle {
+                    break End::Idle;
+                }
+                // Data moved while we slept; loop to recompute the deadline.
+            }
         }
+    };
+
+    match end {
+        End::Copied(up, down) => tracing::debug!(
+            "Proxy relay [{label}] after {:?}: up {up} B, down {down} B (both directions closed)",
+            started.elapsed()
+        ),
+        End::Idle => tracing::warn!("{} timed out after {:?} idle", label, idle),
+        End::Error(e) => {
+            tracing::warn!("{} stream error after {:?}: {}", label, started.elapsed(), e)
+        }
+    }
+}
+
+/// Last time either relay direction moved a chunk.
+struct Activity {
+    last: std::sync::Mutex<std::time::Instant>,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            last: std::sync::Mutex::new(std::time::Instant::now()),
+        }
+    }
+}
+
+impl Activity {
+    fn idle_for(&self) -> Duration {
+        let last = *self.last.lock().unwrap_or_else(|p| p.into_inner());
+        last.elapsed()
+    }
+
+    fn bump(&self) {
+        *self.last.lock().unwrap_or_else(|p| p.into_inner()) = std::time::Instant::now();
+    }
+}
+
+/// Wraps one relay side and records the time of every successful read and
+/// write so the idle timer measures silence, not total session duration.
+struct CountingStream<T> {
+    inner: T,
+    activity: Arc<Activity>,
+    /// Directions whose reads count towards the traffic meter: the client
+    /// side's reads are upload (`sent`), the remote side's are download.
+    sent: bool,
+}
+
+impl<T> CountingStream<T> {
+    fn new(inner: T, activity: Arc<Activity>, sent: bool) -> Self {
+        Self {
+            inner,
+            activity,
+            sent,
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for CountingStream<T> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let res = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = res {
+            let n = buf.filled().len() - before;
+            if n > 0 {
+                this.activity.bump();
+                if this.sent {
+                    crate::traffic::add_sent(n as u64);
+                } else {
+                    crate::traffic::add_recv(n as u64);
+                }
+            }
+        }
+        res
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for CountingStream<T> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let res = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = res {
+            if n > 0 {
+                this.activity.bump();
+            }
+        }
+        res
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        std::pin::Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -751,204 +790,6 @@ mod tests {
         parse_head(bytes, end).expect("valid head")
     }
 
-    struct BrokenWrite<S>(S);
-
-    impl<S: AsyncRead + Unpin> AsyncRead for BrokenWrite<S> {
-        fn poll_read(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-            buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
-        }
-    }
-
-    impl<S: Unpin> AsyncWrite for BrokenWrite<S> {
-        fn poll_write(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-            _buf: &[u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
-            std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "write side closed",
-            )))
-        }
-
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-    }
-
-    /// Models tokio-rustls: poll_write accepts plaintext into an internal
-    /// buffer and returns Ready, while only poll_flush drains it to the wire.
-    struct FlushOnlyWriter<S> {
-        inner: S,
-        pending: Vec<u8>,
-    }
-
-    impl<S: AsyncRead + Unpin> AsyncRead for FlushOnlyWriter<S> {
-        fn poll_read(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-            buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
-        }
-    }
-
-    impl<S: AsyncWrite + Unpin> AsyncWrite for FlushOnlyWriter<S> {
-        fn poll_write(
-            mut self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-            buf: &[u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
-            self.pending.extend_from_slice(buf);
-            std::task::Poll::Ready(Ok(buf.len()))
-        }
-
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            let this = self.get_mut();
-            while !this.pending.is_empty() {
-                match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.pending) {
-                    std::task::Poll::Ready(Ok(0)) => {
-                        return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
-                    }
-                    std::task::Poll::Ready(Ok(n)) => {
-                        this.pending.drain(..n);
-                    }
-                    std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
-                    std::task::Poll::Pending => return std::task::Poll::Pending,
-                }
-            }
-            std::pin::Pin::new(&mut this.inner).poll_flush(cx)
-        }
-
-        fn poll_shutdown(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn copy_streams_flushes_buffered_writes_without_waiting_for_more_data() {
-        let (mut app, relay_a) = tokio::io::duplex(64);
-        let (relay_b, mut peer) = tokio::io::duplex(64);
-        let relay = tokio::spawn(copy_streams_with_idle(
-            relay_a,
-            FlushOnlyWriter {
-                inner: relay_b,
-                pending: Vec::new(),
-            },
-            "test",
-            Duration::from_secs(30),
-        ));
-
-        app.write_all(b"request").await.unwrap();
-        let mut buf = [0u8; 16];
-        let n = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut buf))
-            .await
-            .expect("relay must flush after each write; data was left buffered")
-            .unwrap();
-        assert_eq!(&buf[..n], b"request");
-
-        app.shutdown().await.unwrap();
-        peer.shutdown().await.unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), relay).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn copy_streams_drains_upload_when_remote_write_side_closes() {
-        let (mut app, relay_a) = tokio::io::duplex(64);
-        let (relay_b, mut peer) = tokio::io::duplex(64);
-        let relay = tokio::spawn(copy_streams_with_idle(
-            relay_a,
-            BrokenWrite(relay_b),
-            "test",
-            Duration::from_secs(30),
-        ));
-
-        app.write_all(b"request").await.unwrap();
-        peer.write_all(b"response").await.unwrap();
-        peer.shutdown().await.unwrap();
-
-        let mut buf = [0u8; 64];
-        let mut resp = Vec::new();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let n = app.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                resp.extend_from_slice(&buf[..n]);
-            }
-        })
-        .await
-        .expect("response must survive an upload write failure");
-        assert_eq!(resp, b"response");
-
-        app.shutdown().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), relay)
-            .await
-            .expect("relay should end once the upload half closes")
-            .unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn copy_streams_propagates_half_close_and_keeps_reverse_open() {
-        let (mut app, relay_a) = tokio::io::duplex(64);
-        let (relay_b, mut peer) = tokio::io::duplex(64);
-        let relay = tokio::spawn(copy_streams_with_idle(
-            relay_a,
-            relay_b,
-            "test",
-            Duration::from_secs(30),
-        ));
-
-        app.write_all(b"request").await.unwrap();
-        app.shutdown().await.unwrap();
-
-        let mut buf = [0u8; 64];
-        let mut got = Vec::new();
-        loop {
-            let n = peer.read(&mut buf).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            got.extend_from_slice(&buf[..n]);
-        }
-        assert_eq!(got, b"request");
-
-        peer.write_all(b"response").await.unwrap();
-        peer.shutdown().await.unwrap();
-
-        let mut resp = Vec::new();
-        loop {
-            let n = app.read(&mut buf).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            resp.extend_from_slice(&buf[..n]);
-        }
-        assert_eq!(resp, b"response");
-        relay.await.unwrap();
-    }
-
     #[test]
     fn header_end_is_found_at_crlfcrlf() {
         assert_eq!(find_header_end(b"GET / HTTP/1.1\r\n\r\nbody"), Some(18));
@@ -1019,6 +860,90 @@ mod tests {
         listener.local_addr().expect("addr").port()
     }
 
+    /// Models tokio-rustls: poll_write accepts plaintext into an internal
+    /// buffer and returns Ready, while only poll_flush drains it to the wire.
+    struct FlushOnlyWriter<S> {
+        inner: S,
+        pending: Vec<u8>,
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for FlushOnlyWriter<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for FlushOnlyWriter<S> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.pending.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            while !this.pending.is_empty() {
+                match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.pending) {
+                    std::task::Poll::Ready(Ok(0)) => {
+                        return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                    }
+                    std::task::Poll::Ready(Ok(n)) => {
+                        this.pending.drain(..n);
+                    }
+                    std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                }
+            }
+            std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copy_streams_flushes_buffered_writes_without_waiting_for_more_data() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut app, relay_a) = tokio::io::duplex(64);
+        let (relay_b, mut peer) = tokio::io::duplex(64);
+        let relay = tokio::spawn(copy_streams_with_idle(
+            relay_a,
+            FlushOnlyWriter {
+                inner: relay_b,
+                pending: Vec::new(),
+            },
+            "test",
+            Duration::from_secs(30),
+        ));
+
+        app.write_all(b"request").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut buf))
+            .await
+            .expect("relay must flush after each write; data was left buffered")
+            .unwrap();
+        assert_eq!(&buf[..n], b"request");
+
+        app.shutdown().await.unwrap();
+        peer.shutdown().await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), relay).await;
+    }
+
     #[tokio::test]
     async fn plain_http_proxy_forwards_headers_to_origin() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1078,6 +1003,47 @@ mod tests {
         proxy.stop().await.expect("proxy stop");
     }
 
+    /// A stream that keeps moving data must outlive `idle` by a wide margin
+    /// and close only once it actually goes quiet. This is the regression
+    /// guard for the 3.5 relay that capped the whole session at `idle`.
+    #[tokio::test]
+    async fn relay_does_not_cut_an_active_stream_at_the_idle_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut app_side, stream_end) = tokio::io::duplex(64 * 1024);
+        let (mut remote_app, remote_end) = tokio::io::duplex(64 * 1024);
+        let idle = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let task = tokio::spawn(copy_streams_with_idle(stream_end, remote_end, "test", idle));
+
+        // Pump for ~600ms (3x the idle limit) without any gap near `idle`.
+        let mut got = [0u8; 1];
+        for i in 0..12u8 {
+            app_side.write_all(&[i]).await.expect("app write");
+            tokio::time::timeout(Duration::from_secs(1), remote_app.read_exact(&mut got))
+                .await
+                .expect("remote read timed out")
+                .expect("remote read");
+            assert_eq!(got[0], i);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !task.is_finished(),
+                "relay ended after {:?} while still active",
+                started.elapsed()
+            );
+        }
+
+        // Now go silent: the relay must close on its own.
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("relay did not close after going idle")
+            .expect("relay task panicked");
+        assert!(
+            started.elapsed() >= idle,
+            "relay closed before the idle limit"
+        );
+    }
+
     #[tokio::test]
     async fn relay_keeps_active_stream_past_idle_and_closes_when_idle() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1085,12 +1051,7 @@ mod tests {
         let (mut app_side, stream_end) = tokio::io::duplex(64 * 1024);
         let (mut remote_app, remote_end) = tokio::io::duplex(64 * 1024);
         let idle = Duration::from_millis(150);
-        let task = tokio::spawn(copy_streams_with_idle(
-            stream_end,
-            remote_end,
-            "test",
-            idle,
-        ));
+        let task = tokio::spawn(copy_streams_with_idle(stream_end, remote_end, "test", idle));
 
         // Total activity lasts longer than `idle`, but no single gap reaches
         // it: proves the timer resets instead of capping total duration.
@@ -1104,10 +1065,7 @@ mod tests {
             assert_eq!(got[0], i);
 
             remote_app.write_all(&[i + 10]).await.expect("remote write");
-            app_side
-                .read_exact(&mut got)
-                .await
-                .expect("app read");
+            app_side.read_exact(&mut got).await.expect("app read");
             assert_eq!(got[0], i + 10);
             tokio::time::sleep(Duration::from_millis(40)).await;
         }

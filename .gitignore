@@ -20,3 +20,6 @@ src-tauri/WebView2FixedRuntime109/
 resources/webview2/
 dist-win/
 !resources/webview2/.gitkeep
+
+# Engram AI agent memory
+.engram/

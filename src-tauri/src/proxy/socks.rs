@@ -76,6 +76,15 @@ async fn resolve(host: &str, port: u16) -> crate::error::Result<Vec<SocketAddr>>
 pub async fn dial_direct(target_host: &str, target_port: u16) -> crate::error::Result<TcpStream> {
     let addrs = resolve(target_host, target_port).await?;
     let addr_label = socket_addr(target_host, target_port);
+    tracing::debug!(
+        "Direct dial {} -> resolved {}",
+        addr_label,
+        addrs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 
     // Try every resolved address within one overall connect budget instead
     // of spending the full timeout on a blackholed IPv6 address.
@@ -87,13 +96,26 @@ pub async fn dial_direct(target_host: &str, target_port: u16) -> crate::error::R
         if remaining.is_zero() {
             break;
         }
+        let started = Instant::now();
         match tokio::time::timeout(remaining, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
+                tracing::debug!(
+                    "Direct dial {} connected to {} in {:?}",
+                    addr_label,
+                    addr,
+                    started.elapsed()
+                );
                 return Ok(stream);
             }
-            Ok(Err(e)) => last_error = Some(e.to_string()),
-            Err(_) => last_error = Some(format!("timed out connecting to {}", addr)),
+            Ok(Err(e)) => {
+                tracing::debug!("Direct dial {} -> {} failed: {}", addr_label, addr, e);
+                last_error = Some(e.to_string());
+            }
+            Err(_) => {
+                tracing::debug!("Direct dial {} -> {} timed out", addr_label, addr);
+                last_error = Some(format!("timed out connecting to {}", addr));
+            }
         }
     }
 

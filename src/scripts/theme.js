@@ -6,15 +6,15 @@ const STORAGE_KEY = 'haiobypass:theme';
 const VALID = new Set(['system', 'light', 'dark']);
 const media = window.matchMedia('(prefers-color-scheme: dark)');
 
-let mode = 'system';
+let mode = 'dark';
 let onApply = null;
 
 function readStoredMode() {
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
-    return VALID.has(stored) ? stored : 'system';
+    return VALID.has(stored) ? stored : 'dark';
   } catch (_) {
-    return 'system';
+    return 'dark';
   }
 }
 
