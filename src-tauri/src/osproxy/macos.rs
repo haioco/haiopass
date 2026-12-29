@@ -107,11 +107,19 @@ pub fn get_current_proxy() -> crate::error::Result<String> {
 pub fn set_proxy(addr: &str) -> crate::error::Result<()> {
     // `apply()` passes "127.0.0.1:<port>"; `restore()` passes a previously
     // backed-up PAC url — accept both.
-    let pac_url = if addr.starts_with("http://") || addr.starts_with("https://") {
+    let is_url = addr.starts_with("http://") || addr.starts_with("https://");
+    let mut manual: Option<(String, String)> = None;
+    let pac_url = if is_url {
         addr.to_string()
     } else {
         let parts: Vec<&str> = addr.split(':').collect();
         let port: u16 = parts.get(1).and_then(|p| p.parse().ok()).unwrap_or(11032);
+        // Android Studio / Gradle / JVM tools ignore PAC and only read the
+        // manual HTTP/HTTPS proxy, so set that alongside the PAC url.
+        manual = Some((
+            parts.first().copied().unwrap_or("127.0.0.1").to_string(),
+            port.to_string(),
+        ));
         format!("http://127.0.0.1:{}/pac.js", port)
     };
     let services = get_active_services()?;
@@ -125,7 +133,14 @@ pub fn set_proxy(addr: &str) -> crate::error::Result<()> {
     let mut failed = Vec::new();
     for service in &services {
         let args: Vec<&str> = vec!["-setautoproxyurl", service, &pac_url];
-        if run(&args).is_err() {
+        let mut ok = run(&args).is_ok();
+        if ok {
+            if let Some((host, port_str)) = &manual {
+                ok = run(&["-setwebproxy", service, host, port_str, "off"]).is_ok()
+                    && run(&["-setsecurewebproxy", service, host, port_str, "off"]).is_ok();
+            }
+        }
+        if !ok {
             failed.push(service.clone());
         }
     }
@@ -141,6 +156,17 @@ pub fn set_proxy(addr: &str) -> crate::error::Result<()> {
                 sh_quote(&pac_url),
                 sh_quote(service),
             ));
+            if let Some((host, port_str)) = &manual {
+                snippet.push_str(&format!(
+                    "networksetup -setwebproxy {} {} {}; networksetup -setsecurewebproxy {} {} {}; ",
+                    sh_quote(service),
+                    sh_quote(host),
+                    sh_quote(port_str),
+                    sh_quote(service),
+                    sh_quote(host),
+                    sh_quote(port_str),
+                ));
+            }
         }
         run_elevated(snippet.trim_end())?;
     }
@@ -165,7 +191,10 @@ pub fn clear_proxy() -> crate::error::Result<()> {
     let services = get_active_services().unwrap_or_default();
     let mut failed = Vec::new();
     for service in &services {
-        if run(&["-setautoproxystate", service, "off"]).is_err() {
+        let ok = run(&["-setautoproxystate", service, "off"]).is_ok()
+            && run(&["-setwebproxystate", service, "off"]).is_ok()
+            && run(&["-setsecurewebproxystate", service, "off"]).is_ok();
+        if !ok {
             failed.push(service.clone());
         }
     }
@@ -173,7 +202,9 @@ pub fn clear_proxy() -> crate::error::Result<()> {
         let mut snippet = String::new();
         for service in &failed {
             snippet.push_str(&format!(
-                "networksetup -setautoproxystate {} off; ",
+                "networksetup -setautoproxystate {} off; networksetup -setwebproxystate {} off; networksetup -setsecurewebproxystate {} off; ",
+                sh_quote(service),
+                sh_quote(service),
                 sh_quote(service)
             ));
         }
