@@ -43,6 +43,8 @@ pub const FALLBACK_DOMAINS: &[&str] = &[
     "stability.ai",
     "suno.com",
     "udio.com",
+    "kiro.dev",
+    "kiro.aws.dev",
     // Developer / package registries
     "github.com",
     "githubusercontent.com",

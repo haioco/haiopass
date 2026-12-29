@@ -37,6 +37,7 @@ export const PRESET_LABELS = {
   maven: 'Maven',
   pip: 'pip (Python)',
   docker: 'Docker',
+  kiro: 'Kiro',
   curl: 'curl',
 };
 
@@ -47,6 +48,7 @@ const PRESET_FILES = {
   maven: '~/.m2/settings.xml',
   pip: 'pip.ini (Windows) / ~/.config/pip/pip.conf',
   docker: '~/.docker/config.json',
+  kiro: '%APPDATA%/Kiro/User/settings.json · ~/Library/Application Support/Kiro/User/settings.json · ~/.config/Kiro/User/settings.json',
   curl: '~/.curlrc',
 };
 
@@ -230,6 +232,7 @@ const LAUNCH_PRESETS = navigator.userAgent.includes('Windows')
       ['Cursor', '%LOCALAPPDATA%\\Programs\\Cursor\\Cursor.exe'],
       ['VS Code', '%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe'],
       ['Antigravity', '%LOCALAPPDATA%\\Programs\\Antigravity\\Antigravity.exe'],
+      ['Kiro', '%LOCALAPPDATA%\\Programs\\Kiro\\Kiro.exe'],
       ['Docker', 'C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe'],
       ['Terminal', 'C:\\Windows\\System32\\cmd.exe'],
     ]
@@ -238,12 +241,14 @@ const LAUNCH_PRESETS = navigator.userAgent.includes('Windows')
         ['Cursor', '/Applications/Cursor.app/Contents/MacOS/Cursor'],
         ['VS Code', '/Applications/Visual Studio Code.app/Contents/MacOS/Electron'],
         ['Antigravity', '/Applications/Antigravity.app/Contents/MacOS/Antigravity'],
+        ['Kiro', '/Applications/Kiro.app/Contents/MacOS/Kiro'],
         ['Terminal', '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal'],
       ]
     : [
         ['Cursor', '/usr/bin/cursor'],
         ['VS Code', '/usr/bin/code'],
         ['Antigravity', '/usr/bin/antigravity'],
+        ['Kiro', '/usr/bin/kiro'],
         ['Terminal', '/usr/bin/x-terminal-emulator'],
       ];
 

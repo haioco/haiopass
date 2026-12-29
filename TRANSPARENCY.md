@@ -36,6 +36,7 @@ default and opt-in):
   - Maven: `~/.m2/settings.xml`
   - pip: `~/AppData/Roaming/pip/pip.ini` (Windows) or `~/.config/pip/pip.conf`
   - Docker: `~/.docker/config.json`
+  - Kiro: `%APPDATA%\Kiro\User\settings.json` (Windows) / `~/Library/Application Support/Kiro/User/settings.json` (macOS) / `~/.config/Kiro/User/settings.json` (Linux)
   - curl: `~/.curlrc`
 
 ## Startup registration (opt-in)

@@ -55,7 +55,7 @@ second user or team seat.
   included.
 - **Selective by design** — a domain allowlist decides what enters the tunnel; everything else is
   direct.
-- **Dev-tool presets** — Gradle, Maven, npm, pip, git, Docker, Go, curl.
+- **Dev-tool presets** — Gradle, Maven, pip, Docker, Kiro, curl.
 - **Tray, autostart, auto-update** — updates prefer `my.haio.ir` and fall back to GitHub.
 
 ## Platforms
