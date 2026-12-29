@@ -672,18 +672,30 @@
                 <input type="number" id="portInput" min="1024" max="65535" value="11032" />
               </div>
               <div class="connection-mode-wrap">
-                <label class="connection-mode-pill" for="connectionModeToggle">
-                  <span class="connection-mode-copy">
-                    <span class="connection-mode-title" data-i18n="connectionMode">Connection mode</span>
-                    <span class="connection-mode-value" id="connectionModeValue" data-i18n="connectionModeProxy">Proxy</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    id="connectionModeToggle"
-                    class="native-switch connection-mode-switch"
-                    role="switch"
-                    aria-label="Connection mode" />
-                </label>
+                <div
+                  class="connection-mode-options"
+                  id="connectionModeGroup"
+                  role="radiogroup"
+                  aria-label="Connection mode">
+                  <label class="connection-mode-pill">
+                    <span class="connection-mode-title" data-i18n="connectionModeProxy">Proxy</span>
+                    <input
+                      type="radio"
+                      name="connectionMode"
+                      id="connectionModeProxy"
+                      value="proxy"
+                      class="connection-mode-radio" />
+                  </label>
+                  <label class="connection-mode-pill">
+                    <span class="connection-mode-title" data-i18n="connectionModeTun">Tunnel (TUN)</span>
+                    <input
+                      type="radio"
+                      name="connectionMode"
+                      id="connectionModeTun"
+                      value="tun"
+                      class="connection-mode-radio" />
+                  </label>
+                </div>
                 <small class="connection-mode-desc" data-i18n="connectionModeDesc">Tunnel: every app is routed with no proxy setup (Windows, macOS, Linux beta; needs admin)</small>
               </div>
               <label class="setting-row">

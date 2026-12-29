@@ -6,8 +6,10 @@ const autostartToggle = document.getElementById('autostartToggle');
 const closeToTrayToggle = document.getElementById('closeToTrayToggle');
 const quicBlockToggle = document.getElementById('quicBlockToggle');
 const gamingToggle = document.getElementById('gamingToggle');
-const connectionModeToggle = document.getElementById('connectionModeToggle');
-const connectionModeValue = document.getElementById('connectionModeValue');
+const connectionModeGroup = document.getElementById('connectionModeGroup');
+const connectionModeRadios = Array.from(
+  document.querySelectorAll('input[name="connectionMode"]')
+);
 const launchStatus = document.getElementById('launchStatus');
 const launchPresets = document.getElementById('launchPresets');
 const perAppList = document.getElementById('perAppList');
@@ -121,11 +123,9 @@ window.settingsModule = {
     closeToTrayToggle.checked = state.minimizeToTray !== false;
     quicBlockToggle.checked = Boolean(state.blockQuic);
     if (gamingToggle) gamingToggle.checked = Boolean(state.gamingMode);
-    if (connectionModeToggle) {
+    if (connectionModeRadios.length) {
       const mode = state.connectionMode === 'tun' ? 'tun' : 'proxy';
-      connectionModeToggle.checked = mode === 'tun';
-      connectionModeToggle.dataset.current = mode;
-      updateConnectionModeValue(mode);
+      applyConnectionModeSelection(mode);
     }
 
     await refreshPerAppList();
@@ -169,79 +169,83 @@ gamingToggle?.addEventListener('change', () => {
   });
 });
 
-function updateConnectionModeValue(mode) {
-  const isTun = mode === 'tun';
-  if (connectionModeValue) {
-    connectionModeValue.textContent = isTun ? t().connectionModeTun : t().connectionModeProxy;
+function applyConnectionModeSelection(mode) {
+  const normalized = mode === 'tun' ? 'tun' : 'proxy';
+  for (const radio of connectionModeRadios) {
+    const selected = radio.value === normalized;
+    radio.checked = selected;
+    radio.closest('.connection-mode-pill')?.classList.toggle('selected', selected);
   }
-  if (connectionModeToggle) {
-    connectionModeToggle.setAttribute('aria-checked', isTun ? 'true' : 'false');
+  if (connectionModeGroup) {
+    connectionModeGroup.dataset.current = normalized;
+    connectionModeGroup.setAttribute('aria-label', t().connectionMode);
   }
+}
+
+function setConnectionModeDisabled(disabled) {
+  for (const radio of connectionModeRadios) radio.disabled = disabled;
 }
 
 // Switching mode while connected restarts the connection in the new mode
 // (backend-side). Tunnel mode needs the privileged helper: confirm, then
 // let the backend raise the system pkexec prompt before switching.
-connectionModeToggle?.addEventListener('change', async () => {
-  const previous = connectionModeToggle.dataset.current || 'proxy';
-  const next = connectionModeToggle.checked ? 'tun' : 'proxy';
-  const tr = t();
-  connectionModeToggle.disabled = true;
-  try {
-    if (next === 'tun') {
-      const status = await invoke('get_status');
-      if (status.tunSupported === false) {
-        throw new Error(tr.tunUnsupported);
-      }
-      if (!status.tunReady) {
-        if (typeof window.confirmTunElevation !== 'function') {
-          throw new Error(tr.tunNeedsAdmin);
-        }
-        const okay = await window.confirmTunElevation();
-        if (!okay) {
-          connectionModeToggle.checked = previous === 'tun';
-          updateConnectionModeValue(previous);
-          return;
-        }
-        try {
-          await invoke('launch_tun_helper');
-        } catch (error) {
-          const fmt = typeof window.describeEnableError === 'function'
-            ? window.describeEnableError(error)
-            : '';
-          throw new Error(fmt || String(error) || tr.tunNotApplied);
-        }
-      }
-    }
-    await invoke('set_connection_mode', { mode: next });
-    connectionModeToggle.dataset.current = next;
-    connectionModeToggle.checked = next === 'tun';
-    updateConnectionModeValue(next);
-    if (typeof window.appReloadStatus === 'function') {
-      await window.appReloadStatus();
-    }
-  } catch (error) {
-    const fmt = typeof window.describeEnableError === 'function'
-      ? window.describeEnableError(error)
-      : '';
-    reportError(fmt || String(error) || tr.settingsLoadFailed);
+for (const radio of connectionModeRadios) {
+  radio.addEventListener('change', async () => {
+    if (!radio.checked) return;
+    const previous = connectionModeGroup?.dataset.current || 'proxy';
+    const next = radio.value === 'tun' ? 'tun' : 'proxy';
+    const tr = t();
+    setConnectionModeDisabled(true);
     try {
-      const status = await invoke('get_status');
-      const mode = status.connectionMode || previous;
-      connectionModeToggle.checked = mode === 'tun';
-      connectionModeToggle.dataset.current = mode;
-      updateConnectionModeValue(mode);
+      if (next === 'tun') {
+        const status = await invoke('get_status');
+        if (status.tunSupported === false) {
+          throw new Error(tr.tunUnsupported);
+        }
+        if (!status.tunReady) {
+          if (typeof window.confirmTunElevation !== 'function') {
+            throw new Error(tr.tunNeedsAdmin);
+          }
+          const okay = await window.confirmTunElevation();
+          if (!okay) {
+            applyConnectionModeSelection(previous);
+            return;
+          }
+          try {
+            await invoke('launch_tun_helper');
+          } catch (error) {
+            const fmt = typeof window.describeEnableError === 'function'
+              ? window.describeEnableError(error)
+              : '';
+            throw new Error(fmt || String(error) || tr.tunNotApplied);
+          }
+        }
+      }
+      await invoke('set_connection_mode', { mode: next });
+      applyConnectionModeSelection(next);
       if (typeof window.appReloadStatus === 'function') {
         await window.appReloadStatus();
       }
-    } catch (_) {
-      connectionModeToggle.checked = previous === 'tun';
-      updateConnectionModeValue(previous);
+    } catch (error) {
+      const fmt = typeof window.describeEnableError === 'function'
+        ? window.describeEnableError(error)
+        : '';
+      reportError(fmt || String(error) || tr.settingsLoadFailed);
+      try {
+        const status = await invoke('get_status');
+        const mode = status.connectionMode || previous;
+        applyConnectionModeSelection(mode);
+        if (typeof window.appReloadStatus === 'function') {
+          await window.appReloadStatus();
+        }
+      } catch (_) {
+        applyConnectionModeSelection(previous);
+      }
+    } finally {
+      setConnectionModeDisabled(false);
     }
-  } finally {
-    connectionModeToggle.disabled = false;
-  }
-});
+  });
+}
 
 /* Per-app routing: saved apps and one-click proxied launch. */
 const LAUNCH_PRESETS = navigator.userAgent.includes('Windows')

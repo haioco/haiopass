@@ -47,8 +47,10 @@ const elevateCancel = $('elevateCancel');
 const modeProxyBtn = $('modeProxyBtn');
 const modeTunBtn = $('modeTunBtn');
 const modeHint = $('modeHint');
-const connectionModeToggle = $('connectionModeToggle');
-const connectionModeValue = $('connectionModeValue');
+const connectionModeGroup = $('connectionModeGroup');
+const connectionModeRadios = Array.from(
+  document.querySelectorAll('input[name="connectionMode"]')
+);
 const trafficRow = $('trafficRow');
 const trafficUp = $('trafficUp');
 const trafficDown = $('trafficDown');
@@ -767,13 +769,15 @@ function renderConnectionMode(data) {
   const modeSeg = $('modeSeg');
   if (modeSeg) modeSeg.dataset.i = mode === 'tun' ? '1' : '0';
 
-  if (connectionModeToggle) {
-    const isTun = mode === 'tun';
-    if (connectionModeToggle.checked !== isTun) connectionModeToggle.checked = isTun;
-    connectionModeToggle.dataset.current = mode;
-    connectionModeToggle.setAttribute('aria-checked', isTun ? 'true' : 'false');
-    if (connectionModeValue) {
-      connectionModeValue.textContent = isTun ? t.connectionModeTun : t.connectionModeProxy;
+  if (connectionModeRadios.length) {
+    for (const radio of connectionModeRadios) {
+      const selected = radio.value === mode;
+      if (radio.checked !== selected) radio.checked = selected;
+      radio.closest('.connection-mode-pill')?.classList.toggle('selected', selected);
+    }
+    if (connectionModeGroup) {
+      connectionModeGroup.dataset.current = mode;
+      connectionModeGroup.setAttribute('aria-label', t.connectionMode);
     }
   }
 
