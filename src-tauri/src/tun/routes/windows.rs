@@ -1,5 +1,11 @@
-//! Windows TUN routing backend: WinTun adapter (created by the `tun` crate)
-//! plus PowerShell / netsh for address, policy-free split routes and DNS.
+//! Windows TUN routing backend: WinTun adapter (created by the `tun` crate,
+//! which also sets its address and metric through WinAPI) plus fast
+//! netsh/route.exe setup and a single PowerShell call for the NRPT DNS rule.
+//!
+//! PowerShell cmdlets (Get-NetRoute/New-NetRoute/Set-NetIPInterface) cost
+//! several seconds per invocation on Windows; the helper's start budget is
+//! tight, so interface/route inspection uses `netsh` and route changes use
+//! `route.exe`. Only the Name Resolution Policy Table rule needs PowerShell.
 //!
 //! Layout while the tunnel is up:
 //! - two /1 routes (`0.0.0.0/1`, `128.0.0.0/1`) on the WinTun adapter so the
@@ -25,6 +31,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 pub const TUN_NAME: &str = "haio0";
 pub const TUN_ADDR: Ipv4Addr = Ipv4Addr::new(10, 231, 231, 1);
@@ -51,12 +58,30 @@ pub struct SavedRoutes {
     pub nrpt_added: bool,
 }
 
-fn state_path() -> PathBuf {
-    crate::config::Store::config_dir().join(STATE_FILE)
+#[derive(Debug, Clone)]
+struct IfaceRow {
+    idx: u32,
+    metric: u32,
+    name: String,
 }
 
-fn ps_quote(s: &str) -> String {
-    s.replace('\'', "''")
+#[derive(Debug, Clone)]
+struct DefaultRoute {
+    gateway: Option<Ipv4Addr>,
+    idx: u32,
+    metric: u32,
+}
+
+struct EnvInfo {
+    orig_gateway: Option<Ipv4Addr>,
+    orig_if_index: u32,
+    orig_alias: String,
+    tun_if_index: u32,
+    upstream_dns: Option<Ipv4Addr>,
+}
+
+fn state_path() -> PathBuf {
+    crate::config::Store::config_dir().join(STATE_FILE)
 }
 
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
@@ -78,7 +103,8 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
-fn run_best(program: &str, args: &[&str]) {
+/// Best-effort command: a route/server that is already gone is fine.
+fn run_quiet(program: &str, args: &[&str]) {
     let _ = Command::new(program)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
@@ -99,186 +125,329 @@ fn ps(script: &str) -> Result<String, String> {
     )
 }
 
-/// Parse `NextHop|InterfaceIndex|InterfaceAlias` from Get-NetRoute.
-pub fn parse_default(output: &str) -> Option<(Option<Ipv4Addr>, u32, String)> {
-    let line = output.lines().rev().find(|l| l.matches('|').count() >= 2)?;
-    let mut parts = line.splitn(3, '|');
-    let next = parts.next()?.trim();
-    let index = parts.next()?.trim().parse::<u32>().ok()?;
-    let alias = parts.next()?.trim().to_string();
-    if index == 0 || alias.is_empty() {
-        return None;
+/// Parse `netsh interface ipv4 show interfaces`:
+/// `Idx  Met  MTU  State  Name` (name may contain spaces).
+fn parse_interfaces(output: &str) -> Vec<IfaceRow> {
+    let mut rows = Vec::new();
+    for raw in output.lines() {
+        let tokens: Vec<&str> = raw.split_whitespace().collect();
+        if tokens.len() < 5 {
+            continue;
+        }
+        let (Ok(idx), Ok(metric)) = (tokens[0].parse::<u32>(), tokens[1].parse::<u32>()) else {
+            continue;
+        };
+        rows.push(IfaceRow {
+            idx,
+            metric,
+            name: tokens[4..].join(" "),
+        });
     }
-    let gateway = next.parse::<Ipv4Addr>().ok().filter(|ip| !ip.is_unspecified());
-    Some((gateway, index, alias))
+    rows
 }
 
-fn capture_default() -> Result<(Option<Ipv4Addr>, u32, String), String> {
-    let out = ps(
-        "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue \
-         | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1; \
-         if ($r) { Write-Output (\"{0}|{1}|{2}\" -f $r.NextHop, $r.InterfaceIndex, $r.InterfaceAlias) }",
-    )?;
-    parse_default(&out).ok_or_else(|| "no IPv4 default route found (Get-NetRoute 0.0.0.0/0 is empty)".into())
+/// Parse `netsh interface ipv4 show route` rows for 0.0.0.0/0:
+/// `Publish  Type  Met  Prefix  Idx  Gateway/Interface Name`.
+fn parse_default_routes(output: &str) -> Vec<DefaultRoute> {
+    let mut routes = Vec::new();
+    for raw in output.lines() {
+        let tokens: Vec<&str> = raw.split_whitespace().collect();
+        if tokens.len() < 5 || tokens[3] != "0.0.0.0/0" {
+            continue;
+        }
+        let (Ok(metric), Ok(idx)) = (tokens[2].parse::<u32>(), tokens[4].parse::<u32>()) else {
+            continue;
+        };
+        let gateway = if tokens.len() >= 6 {
+            tokens[5..]
+                .join(" ")
+                .parse::<Ipv4Addr>()
+                .ok()
+                .filter(|ip| !ip.is_unspecified())
+        } else {
+            None
+        };
+        routes.push(DefaultRoute {
+            gateway,
+            idx,
+            metric,
+        });
+    }
+    routes
 }
 
-/// Upstream DNS servers from all active adapters (read before we point the
-/// WinTun adapter at our gateway). Prefers a real IPv4 server.
-pub fn resolv_conf_server() -> Option<Ipv4Addr> {
-    let out = ps(
-        "Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue \
-         | Where-Object { $_.ServerAddresses } | ForEach-Object { $_.ServerAddresses }",
-    )
-    .ok()?;
-    for line in out.lines() {
-        if let Ok(ip) = line.trim().parse::<Ipv4Addr>() {
-            if !ip.is_unspecified() && !ip.is_loopback() && ip != TUN_ADDR {
-                return Some(ip);
+/// Choose the IPv4 default route with the lowest effective metric
+/// (`RouteMetric + InterfaceMetric`), the same order Windows uses.
+fn select_default(
+    interfaces: &[IfaceRow],
+    routes: &[DefaultRoute],
+) -> Option<(Option<Ipv4Addr>, u32, String)> {
+    let mut best: Option<(u32, &DefaultRoute)> = None;
+    for route in routes {
+        let iface_metric = interfaces
+            .iter()
+            .find(|i| i.idx == route.idx)
+            .map(|i| i.metric)
+            .unwrap_or(0);
+        let combined = route.metric.saturating_add(iface_metric);
+        if best.map_or(true, |(m, _)| combined < m) {
+            best = Some((combined, route));
+        }
+    }
+    let (_, route) = best?;
+    let alias = interfaces
+        .iter()
+        .find(|i| i.idx == route.idx)
+        .map(|i| i.name.clone())
+        .filter(|name| !name.is_empty())?;
+    Some((route.gateway, route.idx, alias))
+}
+
+/// Parse the first usable IPv4 server from `netsh interface ipv4 show
+/// dnsservers`. The output includes prose and possibly several addresses.
+fn parse_dns_servers(output: &str) -> Option<Ipv4Addr> {
+    for raw in output.lines() {
+        for token in raw.split_whitespace() {
+            let token = token.trim_matches(|c: char| {
+                matches!(c, ',' | ';' | ':' | '(' | ')' | '"' | '\'')
+            });
+            if let Ok(ip) = token.parse::<Ipv4Addr>() {
+                if !ip.is_unspecified() && !ip.is_loopback() && ip != TUN_ADDR {
+                    return Some(ip);
+                }
             }
         }
     }
     None
 }
 
-fn tun_if_index(tun_name: &str) -> Result<u32, String> {
-    let script = format!(
-        "(Get-NetAdapter -Name '{}' -ErrorAction Stop | Select-Object -First 1).ifIndex",
-        ps_quote(tun_name)
-    );
-    for attempt in 0..10 {
-        if let Ok(out) = ps(&script) {
-            if let Ok(idx) = out.trim().parse::<u32>() {
-                if idx != 0 {
-                    return Ok(idx);
-                }
+fn show_interfaces() -> Result<Vec<IfaceRow>, String> {
+    let out = run("netsh", &["interface", "ipv4", "show", "interfaces"])?;
+    Ok(parse_interfaces(&out))
+}
+
+fn capture_environment(tun_name: &str) -> Result<EnvInfo, String> {
+    let mut interfaces = Vec::new();
+    let mut tun_idx = None;
+    for attempt in 0..15 {
+        if let Ok(rows) = show_interfaces() {
+            if let Some(row) = rows
+                .iter()
+                .find(|row| row.name.eq_ignore_ascii_case(tun_name))
+            {
+                tun_idx = Some(row.idx);
+                interfaces = rows;
+                break;
             }
+            interfaces = rows;
         }
-        if attempt < 9 {
-            std::thread::sleep(std::time::Duration::from_millis(200));
+        if attempt < 14 {
+            std::thread::sleep(Duration::from_millis(150));
         }
     }
-    Err(format!("cannot find interface index of WinTun adapter '{tun_name}'"))
-}
+    let tun_if_index =
+        tun_idx.ok_or_else(|| format!("cannot find interface index of WinTun adapter '{tun_name}'"))?;
 
-fn adapter_present(tun_name: &str) -> bool {
-    let script = format!(
-        "if (Get-NetAdapter -Name '{}' -ErrorAction SilentlyContinue) {{ 'yes' }} else {{ 'no' }}",
-        ps_quote(tun_name)
-    );
-    ps(&script).map(|s| s.trim() == "yes").unwrap_or(false)
-}
+    let route_out = run("netsh", &["interface", "ipv4", "show", "route"])?;
+    let routes = parse_default_routes(&route_out);
+    let (orig_gateway, orig_if_index, orig_alias) = select_default(&interfaces, &routes)
+        .ok_or_else(|| "no IPv4 default route found (netsh show route is empty)".to_string())?;
 
-fn remove_route(prefix: &str, if_index: u32) {
-    let script = format!(
-        "Remove-NetRoute -DestinationPrefix '{prefix}' -InterfaceIndex {if_index} -Confirm:$false -ErrorAction SilentlyContinue | Out-Null"
-    );
-    let _ = ps(&script);
-}
-
-fn add_route(prefix: &str, if_index: u32, next_hop: Ipv4Addr, metric: u32) -> Result<(), String> {
-    let script = format!(
-        "Remove-NetRoute -DestinationPrefix '{prefix}' -InterfaceIndex {if_index} -Confirm:$false -ErrorAction SilentlyContinue | Out-Null; \
-         New-NetRoute -DestinationPrefix '{prefix}' -InterfaceIndex {if_index} -NextHop '{next}' -RouteMetric {metric} -Confirm:$false -ErrorAction Stop | Out-Null",
-        next = next_hop
-    );
-    ps(&script).map(|_| ())
-}
-
-fn remove_nrpt() {
-    let _ = ps(&format!(
-        "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -eq '{NRPT_COMMENT}' }} \
-         | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force -ErrorAction SilentlyContinue }}"
-    ));
-}
-
-fn add_nrpt() -> Result<(), String> {
-    remove_nrpt();
-    let script = format!(
-        "Add-DnsClientNrptRule -Namespace '.' -NameServers '{TUN_ADDR}' -Comment '{NRPT_COMMENT}' -ErrorAction Stop | Out-Null"
-    );
-    ps(&script).map(|_| ())
-}
-
-fn set_tun_dns(tun_name: &str) -> Result<(), String> {
-    run(
+    let dns_arg = format!("name={orig_alias}");
+    let upstream_dns = run(
         "netsh",
+        &["interface", "ipv4", "show", "dnsservers", dns_arg.as_str()],
+    )
+    .ok()
+    .and_then(|out| parse_dns_servers(&out));
+
+    Ok(EnvInfo {
+        orig_gateway,
+        orig_if_index,
+        orig_alias,
+        tun_if_index,
+        upstream_dns,
+    })
+}
+
+fn delete_route(if_index: u32, dest: Ipv4Addr, mask: Ipv4Addr) {
+    let dest = dest.to_string();
+    let mask = mask.to_string();
+    let if_index = if_index.to_string();
+    run_quiet(
+        "route.exe",
         &[
-            "interface",
-            "ipv4",
-            "set",
-            "dnsservers",
-            &format!("name={tun_name}"),
-            "static",
-            &TUN_ADDR.to_string(),
-            "primary",
+            "DELETE",
+            dest.as_str(),
+            "MASK",
+            mask.as_str(),
+            "IF",
+            if_index.as_str(),
+        ],
+    );
+}
+
+fn add_route(
+    if_index: u32,
+    dest: Ipv4Addr,
+    mask: Ipv4Addr,
+    next_hop: Ipv4Addr,
+    metric: u32,
+) -> Result<(), String> {
+    delete_route(if_index, dest, mask);
+    let dest = dest.to_string();
+    let mask = mask.to_string();
+    let next_hop = next_hop.to_string();
+    let metric = metric.to_string();
+    let if_index = if_index.to_string();
+    run(
+        "route.exe",
+        &[
+            "ADD",
+            dest.as_str(),
+            "MASK",
+            mask.as_str(),
+            next_hop.as_str(),
+            "METRIC",
+            metric.as_str(),
+            "IF",
+            if_index.as_str(),
         ],
     )
     .map(|_| ())
 }
 
-fn clear_tun_dns(tun_name: &str) {
-    run_best(
-        "netsh",
-        &[
-            "interface",
-            "ipv4",
-            "set",
-            "dnsservers",
-            &format!("name={tun_name}"),
-            "static",
-            "none",
-        ],
-    );
+fn nrpt_add_script() -> String {
+    format!(
+        "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -eq '{NRPT_COMMENT}' }} \
+         | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force -ErrorAction SilentlyContinue }}\n\
+         Add-DnsClientNrptRule -Namespace '.' -NameServers '{TUN_ADDR}' -Comment '{NRPT_COMMENT}' -ErrorAction Stop | Out-Null\n"
+    )
 }
 
-/// Set the WinTun adapter address and a low interface metric. The `tun`
-/// crate configuration for Windows deliberately carries no address/route so
-/// the original default route is still intact when `apply` captures it.
-fn configure_adapter(tun_name: &str) -> Result<(), String> {
-    run(
-        "netsh",
-        &[
-            "interface",
-            "ipv4",
-            "set",
-            "address",
-            &format!("name={tun_name}"),
-            "static",
-            &TUN_DEVICE_ADDR.to_string(),
-            &TUN_NETMASK.to_string(),
-        ],
+fn nrpt_remove_script() -> String {
+    format!(
+        "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -eq '{NRPT_COMMENT}' }} \
+         | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force -ErrorAction SilentlyContinue }} | Out-Null\n\
+         $left = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Comment -eq '{NRPT_COMMENT}' }}).Count\n\
+         if ($left -eq 0) {{ Write-Output 'NRPT_OK' }} else {{ Write-Output ('NRPT_LEFT=' + $left); exit 1 }}\n"
+    )
+}
+
+fn add_nrpt() -> Result<(), String> {
+    ps(&nrpt_add_script()).map(|_| ())
+}
+
+/// Remove every NRPT rule we own and verify none remain.
+fn remove_nrpt() -> bool {
+    match ps(&nrpt_remove_script()) {
+        Ok(out) if out.contains("NRPT_OK") => true,
+        Ok(out) => {
+            tracing::warn!("TUN: NRPT rule still present after removal ({})", out.trim());
+            false
+        }
+        Err(e) => {
+            tracing::warn!("TUN: failed to remove NRPT rule: {e}");
+            false
+        }
+    }
+}
+
+fn apply_inner(saved: &mut SavedRoutes) -> Result<(), String> {
+    // 1. Gate exception first: tunnel client sockets must not enter the TUN.
+    let t = std::time::Instant::now();
+    if let Some(gate_ip) = saved.gate_ip {
+        add_route(
+            saved.orig_if_index,
+            gate_ip,
+            Ipv4Addr::new(255, 255, 255, 255),
+            saved.orig_gateway.unwrap_or(Ipv4Addr::UNSPECIFIED),
+            1,
+        )?;
+    }
+    tracing::info!("TUN routes: gate route in {:?}", t.elapsed());
+    // 2. Split default into two /1 routes on the TUN (original default stays).
+    let t = std::time::Instant::now();
+    add_route(
+        saved.tun_if_index,
+        Ipv4Addr::new(0, 0, 0, 0),
+        Ipv4Addr::new(128, 0, 0, 0),
+        Ipv4Addr::UNSPECIFIED,
+        1,
     )?;
-    let script = format!(
-        "Set-NetIPInterface -InterfaceAlias '{}' -AddressFamily IPv4 -InterfaceMetric 1 -ErrorAction Stop",
-        ps_quote(tun_name)
-    );
-    ps(&script)?;
+    add_route(
+        saved.tun_if_index,
+        Ipv4Addr::new(128, 0, 0, 0),
+        Ipv4Addr::new(128, 0, 0, 0),
+        Ipv4Addr::UNSPECIFIED,
+        1,
+    )?;
+    tracing::info!("TUN routes: split routes in {:?}", t.elapsed());
+    // 3. DNS capture: the tun crate configured the adapter DNS address at
+    // creation; the NRPT rule sends every lookup there regardless of adapter
+    // metric/multi-homing.
+    let t = std::time::Instant::now();
+    add_nrpt()?;
+    tracing::info!("TUN routes: NRPT in {:?}", t.elapsed());
+    saved.nrpt_added = true;
     Ok(())
 }
 
-/// Apply the TUN routing layout. Roll back anything applied on failure.
+/// Undo routes/DNS fast; NRPT removal costs one PowerShell call.
+fn restore_inner(saved: &SavedRoutes) -> bool {
+    let nrpt_ok = if saved.nrpt_added {
+        remove_nrpt()
+    } else {
+        true
+    };
+    delete_route(saved.tun_if_index, Ipv4Addr::new(0, 0, 0, 0), Ipv4Addr::new(128, 0, 0, 0));
+    delete_route(saved.tun_if_index, Ipv4Addr::new(128, 0, 0, 0), Ipv4Addr::new(128, 0, 0, 0));
+    if let Some(gate_ip) = saved.gate_ip {
+        delete_route(saved.orig_if_index, gate_ip, Ipv4Addr::new(255, 255, 255, 255));
+    }
+    PIN_IF_INDEX.store(0, Ordering::Relaxed);
+    nrpt_ok
+}
+
 pub fn apply(tun_name: &str, gate_ip: Option<Ipv4Addr>) -> Result<SavedRoutes, String> {
-    // Capture the original default before adding any TUN routes.
-    let (orig_gateway, orig_if_index, orig_alias) = capture_default()?;
-    let tun_if_index = tun_if_index(tun_name)?;
+    apply_with_dns(tun_name, gate_ip).map(|(saved, _)| saved)
+}
+
+/// Same as `apply`, also returning the upstream DNS server captured before
+/// the DNS takeover (used by the engine's marked DNS sockets).
+pub fn apply_with_dns(
+    tun_name: &str,
+    gate_ip: Option<Ipv4Addr>,
+) -> Result<(SavedRoutes, Option<Ipv4Addr>), String> {
+    let t_capture = Instant::now();
+    let env = capture_environment(tun_name)?;
+    tracing::info!(
+        "TUN routes: environment captured in {:?}",
+        t_capture.elapsed()
+    );
     let mut saved = SavedRoutes {
         tun_name: tun_name.to_string(),
-        orig_gateway,
-        orig_if_index,
-        orig_alias,
-        tun_if_index,
+        orig_gateway: env.orig_gateway,
+        orig_if_index: env.orig_if_index,
+        orig_alias: env.orig_alias,
+        tun_if_index: env.tun_if_index,
         gate_ip,
         nrpt_added: false,
     };
-    let attempt = apply_inner(&mut saved);
-    match attempt {
+    let upstream = env.upstream_dns;
+    let t_apply = Instant::now();
+    match apply_inner(&mut saved) {
         Ok(()) => {
+            tracing::info!(
+                "TUN routes: apply script finished in {:?}",
+                t_apply.elapsed()
+            );
             persist(&saved);
             PIN_IF_INDEX.store(saved.orig_if_index, Ordering::Relaxed);
-            Ok(saved)
+            Ok((saved, upstream))
         }
         Err(e) => {
-            restore_inner(&saved);
+            let _ = restore_inner(&saved);
             Err(e)
         }
     }
@@ -293,69 +462,68 @@ fn persist(saved: &SavedRoutes) {
     }
 }
 
-/// Replace the gate /32 exception route while the tunnel is live. `add_route`
-/// removes any existing prefix before creating it; install the new route first
-/// and only then drop the old one so gate dials never enter the TUN. Persists
-/// the updated `gate_ip` for restore/crash cleanup.
+/// Replace the gate /32 exception route while the tunnel is live. Install the
+/// new route first and only then drop the old one so gate dials never enter
+/// the TUN. Persists the updated `gate_ip` for restore/crash cleanup.
 pub fn refresh_gate_ip(saved: &mut SavedRoutes, gate_ip: Ipv4Addr) -> Result<(), String> {
     if saved.gate_ip == Some(gate_ip) {
         return Ok(());
     }
-    let next = saved.orig_gateway.unwrap_or(Ipv4Addr::UNSPECIFIED);
-    add_route(&format!("{gate_ip}/32"), saved.orig_if_index, next, 1)?;
+    add_route(
+        saved.orig_if_index,
+        gate_ip,
+        Ipv4Addr::new(255, 255, 255, 255),
+        saved.orig_gateway.unwrap_or(Ipv4Addr::UNSPECIFIED),
+        1,
+    )?;
     let old = saved.gate_ip.replace(gate_ip);
     if let Some(old) = old {
         if old != gate_ip {
-            remove_route(&format!("{old}/32"), saved.orig_if_index);
+            delete_route(
+                saved.orig_if_index,
+                old,
+                Ipv4Addr::new(255, 255, 255, 255),
+            );
         }
     }
     persist(saved);
     Ok(())
 }
 
-fn apply_inner(saved: &mut SavedRoutes) -> Result<(), String> {
-    configure_adapter(&saved.tun_name)?;
-
-    // 1. Gate exception first: tunnel client sockets must not enter the TUN.
-    if let Some(gate_ip) = saved.gate_ip {
-        let next = saved.orig_gateway.unwrap_or(Ipv4Addr::UNSPECIFIED);
-        add_route(
-            &format!("{gate_ip}/32"),
-            saved.orig_if_index,
-            next,
-            1,
-        )?;
-    }
-
-    // 2. Split default into two /1 routes on the TUN (original default stays).
-    add_route("0.0.0.0/1", saved.tun_if_index, Ipv4Addr::UNSPECIFIED, 1)?;
-    add_route("128.0.0.0/1", saved.tun_if_index, Ipv4Addr::UNSPECIFIED, 1)?;
-
-    // 3. DNS capture: adapter DNS + NRPT rule for all names.
-    if let Err(e) = set_tun_dns(&saved.tun_name) {
-        tracing::warn!("TUN: setting adapter DNS failed ({e}); relying on NRPT");
-    }
-    add_nrpt()?;
-    saved.nrpt_added = true;
-    Ok(())
-}
-
-fn restore_inner(saved: &SavedRoutes) {
-    // DNS first: stop pointing apps at a gateway that is going away.
-    if saved.nrpt_added {
-        remove_nrpt();
-    }
-    clear_tun_dns(&saved.tun_name);
-    remove_route("0.0.0.0/1", saved.tun_if_index);
-    remove_route("128.0.0.0/1", saved.tun_if_index);
-    if let Some(gate_ip) = saved.gate_ip {
-        remove_route(&format!("{gate_ip}/32"), saved.orig_if_index);
-    }
-    PIN_IF_INDEX.store(0, Ordering::Relaxed);
-}
-
 pub fn restore(saved: &SavedRoutes) -> Result<(), String> {
-    restore_inner(saved);
+    if restore_inner(saved) {
+        let _ = std::fs::remove_file(state_path());
+        Ok(())
+    } else {
+        Err("NRPT rule removal could not be verified; keeping state for cleanup retry".to_string())
+    }
+}
+
+/// True when the WinTun adapter still exists (a live helper or a crashed
+/// one whose handle/reboot hasn't torn it down).
+fn adapter_present() -> Result<bool, String> {
+    let out = run("netsh", &["interface", "show", "interface"])?;
+    Ok(out.lines().any(|line| {
+        line.split_whitespace()
+            .last()
+            .map(|name| name.eq_ignore_ascii_case(TUN_NAME))
+            .unwrap_or(false)
+    }))
+}
+
+/// Best-effort cleanup after a crash. Never touches a live helper's tunnel.
+pub fn cleanup_stale() -> Result<(), String> {
+    if adapter_present()? {
+        return Ok(());
+    }
+    let saved = std::fs::read_to_string(state_path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<SavedRoutes>(&text).ok());
+    if let Some(saved) = saved {
+        if !restore_inner(&saved) {
+            return Err("stale NRPT rule could not be removed; keeping state for retry".to_string());
+        }
+    }
     let _ = std::fs::remove_file(state_path());
     Ok(())
 }
@@ -399,10 +567,10 @@ pub fn pin_socket(socket: std::os::windows::io::RawSocket) -> std::io::Result<()
     if idx == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
-            "no physical interface recorded for TUN pinning",
+            "no physical interface pinned yet",
         ));
     }
-    let value = idx.to_be();
+    let value: u32 = idx.to_be();
     let rc = unsafe {
         setsockopt(
             socket as SOCKET,
@@ -418,44 +586,57 @@ pub fn pin_socket(socket: std::os::windows::io::RawSocket) -> std::io::Result<()
     Ok(())
 }
 
-/// Best-effort cleanup after a crash. Never touches a live helper's tunnel.
-pub fn cleanup_stale() -> Result<(), String> {
-    if adapter_present(TUN_NAME) {
-        return Ok(());
-    }
-    let path = state_path();
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        if let Ok(saved) = serde_json::from_str::<SavedRoutes>(&text) {
-            restore_inner(&saved);
-        }
-    }
-    // Remove a leftover WinTun adapter so a future Adapter::open starts clean.
-    let _ = ps(&format!(
-        "Remove-NetAdapter -Name '{}' -Confirm:$false -ErrorAction SilentlyContinue | Out-Null",
-        ps_quote(TUN_NAME)
-    ));
-    let _ = std::fs::remove_file(&path);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_default_route_line() {
-        let (gw, idx, alias) =
-            parse_default("192.168.1.1|12|Wi-Fi\r\n").expect("parse default");
-        assert_eq!(gw, Some(Ipv4Addr::new(192, 168, 1, 1)));
-        assert_eq!(idx, 12);
-        assert_eq!(alias, "Wi-Fi");
+    fn parses_netsh_interfaces() {
+        let out = "Idx     Met         MTU          State                Name\r\n\
+---  ----------  ----------  ------------  ---------------------------\r\n\
+  1          75  4294967295  connected     Loopback Pseudo-Interface 1\r\n\
+  4          15        1500  connected     Ethernet\r\n\
+ 10           1        1500  connected     haio0\r\n";
+        let rows = parse_interfaces(out);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].idx, 4);
+        assert_eq!(rows[1].metric, 15);
+        assert_eq!(rows[1].name, "Ethernet");
+        assert_eq!(rows[2].name, "haio0");
     }
 
     #[test]
-    fn treats_zero_next_hop_as_on_link() {
-        let (gw, idx, alias) = parse_default("0.0.0.0|7|Ethernet 2\n").expect("parse");
+    fn picks_default_route_by_combined_metric() {
+        let ifaces = parse_interfaces(
+            "Idx Met MTU State Name\n\
+             4 15 1500 connected Ethernet\n\
+             10 1 1500 connected haio0\n",
+        );
+        let routes = parse_default_routes(
+            "Publish Type Met Prefix Idx Gateway/Interface Name\n\
+             No Manual 0 0.0.0.0/0 4 172.30.128.1\n\
+             No Manual 5 0.0.0.0/0 10 On-link\n",
+        );
+        // row 4 effective metric 15; row 10 effective metric 6 -> wins.
+        let (gw, idx, alias) = select_default(&ifaces, &routes).expect("default");
         assert_eq!(gw, None);
-        assert_eq!(idx, 7);
-        assert_eq!(alias, "Ethernet 2");
+        assert_eq!(idx, 10);
+        assert_eq!(alias, "haio0");
+    }
+
+    #[test]
+    fn parses_dns_servers_from_netsh() {
+        let out = "Interface \"Ethernet\" DNS servers configured through DHCP:\n\
+                   172.30.128.1\n\
+                   10.231.231.1\n";
+        assert_eq!(
+            parse_dns_servers(out),
+            Some(Ipv4Addr::new(172, 30, 128, 1))
+        );
+        assert_eq!(
+            parse_dns_servers("DNS servers: 10.231.231.1, 8.8.8.8"),
+            Some(Ipv4Addr::new(8, 8, 8, 8))
+        );
+        assert_eq!(parse_dns_servers("N/A"), None);
     }
 }

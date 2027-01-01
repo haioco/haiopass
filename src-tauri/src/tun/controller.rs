@@ -667,15 +667,38 @@ mod imp {
             let mut child_pid: Option<u32> = None;
             let mut exit_rx = None;
             if elevated {
-                let mut child = Command::new(&exe)
-                    .arg(super::super::HELPER_ARG)
+                // Keep helper diagnostics on disk: on Windows the helper has
+                // no console and the GUI used to discard its output.
+                let log_path = config_dir.join("tun-helper.log");
+                if std::fs::metadata(&log_path)
+                    .map(|m| m.len() > 2 * 1024 * 1024)
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(&log_path);
+                }
+                let log = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log_path)
+                    .ok();
+                let stderr_log = log.as_ref().and_then(|f| f.try_clone().ok());
+                let mut cmd = Command::new(&exe);
+                cmd.arg(super::super::HELPER_ARG)
                     .arg(addr.to_string())
                     .arg(&config_dir_str)
                     .arg(&token)
                     .env("HAIO_CONFIG_DIR", &config_dir)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stdin(Stdio::null());
+                match log {
+                    Some(log) => {
+                        cmd.stdout(Stdio::from(log));
+                        cmd.stderr(stderr_log.map(Stdio::from).unwrap_or_else(Stdio::null));
+                    }
+                    None => {
+                        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                    }
+                }
+                let mut child = cmd
                     .spawn()
                     .map_err(|e| format!("cannot spawn tunnel helper: {e}"))?;
                 child_pid = Some(child.id());
@@ -891,7 +914,7 @@ mod imp {
                 gaming_mode: params.gaming_mode,
             };
             match self
-                .request_locked(&mut inner, &req, Duration::from_secs(30))
+                .request_locked(&mut inner, &req, Duration::from_secs(120))
                 .await?
             {
                 HelperEvent::Started => {
@@ -919,7 +942,7 @@ mod imp {
                 return Ok(());
             }
             let result = self
-                .request_locked(&mut inner, &HelperRequest::Stop, Duration::from_secs(20))
+                .request_locked(&mut inner, &HelperRequest::Stop, Duration::from_secs(45))
                 .await;
             self.set_status(|st| st.active = false);
             match result {
@@ -974,7 +997,7 @@ mod imp {
                     .request_locked(
                         &mut inner,
                         &HelperRequest::Shutdown,
-                        Duration::from_secs(10),
+                        Duration::from_secs(20),
                     )
                     .await;
             }

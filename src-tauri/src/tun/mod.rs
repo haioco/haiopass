@@ -172,6 +172,21 @@ fn resolve_dest(peer: SocketAddr, pool: &FakeIpPool, router: &DomainRouter) -> O
         IpAddr::V4(v4) => v4,
         IpAddr::V6(_) => return None, // IPv6 is not handled by the TUN in v1
     };
+    // Never relay non-unicast traffic out of the engine. A marked socket
+    // pinned with IP_UNICAST_IF still routes multicast/broadcast through the
+    // TUN /1 routes, so relaying it would feed the packet straight back into
+    // the TUN and loop forever (mDNS/SSDP/LLMNR are emitted constantly).
+    if ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        // Subnet broadcasts of the TUN /30 and the link-local range: they
+        // match the haio0 interface route and would loop straight back into
+        // the TUN when relayed from a marked socket.
+        || ip == Ipv4Addr::new(10, 231, 231, 3)
+        || ip == Ipv4Addr::new(169, 254, 255, 255)
+    {
+        return None;
+    }
     if let Some(host) = pool.lookup_host(ip) {
         return Some(if router.should_proxy(&host) {
             Dest::Tunnel(host)
@@ -763,7 +778,15 @@ fn spawn_gate_route_refresh(ctx: Ctx) -> JoinHandle<()> {
 /// Answer (or forward) one DNS query. `None` drops the datagram.
 async fn handle_dns_query(query: &[u8], peer_ip: IpAddr, ctx: &Ctx) -> Option<Vec<u8>> {
     let q: Question = dns::parse_question(query)?;
-    if !q.qname.is_empty() && ctx.router.should_proxy(&q.qname) {
+    let proxy = !q.qname.is_empty() && ctx.router.should_proxy(&q.qname);
+    tracing::debug!(
+        "TUN DNS query {} type={} proxy={} peer={}",
+        q.qname,
+        q.qtype,
+        proxy,
+        peer_ip
+    );
+    if proxy {
         match q.qtype {
             dns::QTYPE_A => {
                 let fake = ctx.pool.alloc(&q.qname);
@@ -956,6 +979,7 @@ async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
         tracing::debug!("TUN TCP {}: fake IP expired, dropping", peer);
         return;
     };
+    tracing::debug!("TUN TCP flow {} -> {:?}", peer, dest);
     let result = match dest {
         Dest::Tunnel(host) => match dial_gate_retry(&ctx, &host, port).await {
             Ok(remote) => relay_tcp(&mut stream, remote).await,
@@ -1137,6 +1161,7 @@ async fn handle_udp(stream: ipstack::IpStackUdpStream, ctx: Ctx) {
         tracing::debug!("TUN UDP {}: fake IP expired, dropping", peer);
         return;
     };
+    tracing::debug!("TUN UDP flow {} -> {:?}", peer, dest);
     match dest {
         Dest::Tunnel(host) => {
             let Some(frame_addr) = resolve_real_ipv4(&host, port, &ctx).await else {
@@ -1327,10 +1352,10 @@ impl TunService {
         gate_server_hint: Option<String>,
     ) -> Result<Self, String> {
         let gate_ip = resolve_gate_ip(gate_server_hint.as_deref()).await;
-        let upstream_dns = routes::resolv_conf_server();
 
         #[cfg(target_os = "linux")]
         {
+            let upstream_dns = routes::resolv_conf_server();
             let mut tun_config = tun::Configuration::default();
             tun_config
                 .tun_name(routes::TUN_NAME)
@@ -1379,6 +1404,7 @@ impl TunService {
 
         #[cfg(target_os = "macos")]
         {
+            let upstream_dns = routes::resolv_conf_server();
             let mut tun_config = tun::Configuration::default();
             tun_config.tun_name(routes::TUN_NAME).mtu(1500);
             tun_config.platform_config(|p| {
@@ -1430,22 +1456,41 @@ impl TunService {
 
         #[cfg(target_os = "windows")]
         {
+            let t_wintun = std::time::Instant::now();
             let dll = routes::wintun_path()?;
             let mut tun_config = tun::Configuration::default();
-            tun_config.tun_name(routes::TUN_NAME).mtu(1500).metric(1);
+            // The tun crate sets the unicast address, prefix and interface
+            // metric through WinAPI inside Adapter creation (destination is
+            // None, so no default route is added here).
+            tun_config
+                .tun_name(routes::TUN_NAME)
+                .address(routes::TUN_DEVICE_ADDR)
+                .netmask(routes::TUN_NETMASK)
+                .mtu(1500)
+                .metric(1)
+                .up();
             tun_config.platform_config(|p| {
                 p.wintun_file(dll.as_os_str().to_os_string());
-                // Address/routes/DNS are configured by routes::apply, so the
-                // adapter may not have an IPv4 interface yet.
-                p.wait_for_interfaces(false, false, Duration::from_secs(5));
+                // Adapter address/metric/DNS are applied by the WinTun helper
+                // through the OS API; routes::apply only owns routes + NRPT.
+                p.dns_servers(&[IpAddr::V4(routes::TUN_ADDR)]);
+                p.wait_for_interfaces(true, false, Duration::from_secs(5));
             });
+            let t_adapter = std::time::Instant::now();
             let device = tun::create_as_async(&tun_config).map_err(|e| {
                 format!(
                     "cannot create Wintun adapter {} ({}) — tunnel mode needs administrator privileges",
                     routes::TUN_NAME, e
                 )
             })?;
-            let saved = routes::apply(routes::TUN_NAME, gate_ip)?;
+            tracing::info!(
+                "TUN windows: wintun dll {:?}, adapter create {:?}",
+                t_adapter.duration_since(t_wintun),
+                t_adapter.elapsed()
+            );
+            let t_routes = std::time::Instant::now();
+            let (saved, upstream_dns) = routes::apply_with_dns(routes::TUN_NAME, gate_ip)?;
+            tracing::info!("TUN windows: routes+dns applied in {:?}", t_routes.elapsed());
             let gate_route = GateRoute::new(saved, gate_server_hint.clone());
             tracing::info!(
                 "TUN mode up: {} ({}/30), gate exception {:?}",
@@ -1475,7 +1520,7 @@ impl TunService {
 
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
-            let _ = (router, gate, upstream_dns, gate_ip);
+            let _ = (router, gate, gate_ip);
             Err("tunnel mode is not available on this platform".to_string())
         }
     }
@@ -1747,6 +1792,22 @@ mod tests {
         let pool = FakeIpPool::default();
         let peer: SocketAddr = (Ipv4Addr::new(198, 18, 9, 9), 443).into();
         assert_eq!(resolve_dest(peer, &pool, &router()), None);
+    }
+
+    #[test]
+    fn dest_multicast_and_broadcast_are_dropped() {
+        let pool = FakeIpPool::default();
+        for ip in [
+            Ipv4Addr::new(224, 0, 0, 251),   // mDNS
+            Ipv4Addr::new(239, 255, 255, 250), // SSDP
+            Ipv4Addr::new(255, 255, 255, 255), // limited broadcast
+            Ipv4Addr::new(10, 231, 231, 3),    // TUN /30 subnet broadcast
+            Ipv4Addr::new(169, 254, 255, 255), // link-local broadcast
+            Ipv4Addr::UNSPECIFIED,
+        ] {
+            let peer: SocketAddr = (ip, 5353).into();
+            assert_eq!(resolve_dest(peer, &pool, &router()), None, "{ip}");
+        }
     }
 
     #[test]
