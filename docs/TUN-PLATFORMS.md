@@ -1,6 +1,6 @@
 # TUN mode on every desktop platform
 
-Status: implemented in the v3.4.0-12 beta (Linux, Windows, macOS); Windows startup, DNS and traffic-loop fixes shipped in v3.4.0-14.
+Status: implemented in the v3.4.0-12 beta (Linux, Windows, macOS); Windows startup, DNS and traffic-loop fixes shipped in v3.4.0-14; raw-IP TCP tunneling for Path of Exile 2 map servers (port 21360) shipped in v3.4.0-15.
 
 ## Why TUN exists
 

@@ -208,6 +208,22 @@ fn resolve_dest(peer: SocketAddr, pool: &FakeIpPool, router: &DomainRouter) -> O
     Some(Dest::DirectAddr(peer))
 }
 
+/// Raw TCP ports that belong to game servers known to publish only an IP
+/// literal (no domain name). In TUN mode any other raw IP is dialed directly,
+/// which bypasses the tunnel and leaves these flows subject to local
+/// filtering/slow international routing. Sending the IP literal to the gate
+/// lets the server apply its own narrow raw-IP policy (tcp.raw_ip_allow).
+const RAW_TUNNEL_TCP_PORTS: &[u16] = &[21360];
+
+fn tunnel_raw_tcp_dest(dest: Dest) -> Dest {
+    match dest {
+        Dest::DirectAddr(addr) if addr.is_ipv4() && RAW_TUNNEL_TCP_PORTS.contains(&addr.port()) => {
+            Dest::Tunnel(addr.ip().to_string())
+        }
+        other => other,
+    }
+}
+
 /// Upstream resolver for a forwarded DNS query addressed to `peer_ip`.
 /// Queries sent to the TUN gateway (TUN_DNS_ADDR) or into the fake range have
 /// no real server behind them, so they go to the captured resolv.conf
@@ -979,6 +995,7 @@ async fn handle_tcp(mut stream: ipstack::IpStackTcpStream, ctx: Ctx) {
         tracing::debug!("TUN TCP {}: fake IP expired, dropping", peer);
         return;
     };
+    let dest = tunnel_raw_tcp_dest(dest);
     tracing::debug!("TUN TCP flow {} -> {:?}", peer, dest);
     let result = match dest {
         Dest::Tunnel(host) => match dial_gate_retry(&ctx, &host, port).await {
@@ -1773,6 +1790,29 @@ mod tests {
         assert_eq!(
             resolve_dest(peer, &pool, &router()),
             Some(Dest::Tunnel("www.google.com".to_string()))
+        );
+    }
+
+    #[test]
+    fn raw_ip_poe2_port_tunnels_by_ip_literal() {
+        let addr: SocketAddr = "8.8.8.8:21360".parse().unwrap();
+        assert_eq!(
+            tunnel_raw_tcp_dest(Dest::DirectAddr(addr)),
+            Dest::Tunnel("8.8.8.8".to_string())
+        );
+    }
+
+    #[test]
+    fn other_raw_ip_tcp_stays_direct() {
+        let addr: SocketAddr = "8.8.8.8:443".parse().unwrap();
+        assert_eq!(
+            tunnel_raw_tcp_dest(Dest::DirectAddr(addr)),
+            Dest::DirectAddr(addr)
+        );
+        let v6: SocketAddr = "[2001:db8::1]:21360".parse().unwrap();
+        assert_eq!(
+            tunnel_raw_tcp_dest(Dest::DirectAddr(v6)),
+            Dest::DirectAddr(v6)
         );
     }
 
